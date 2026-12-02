@@ -1848,7 +1848,6 @@ func TestServerSessionHandle_RejectsRemovedMethodsOnNewProtocol(t *testing.T) {
 	}{
 		{"initialize", methodInitialize},
 		{"ping", methodPing},
-		{"notifications/initialized", notificationInitialized},
 	}
 
 	for _, tc := range tests {
@@ -1876,6 +1875,67 @@ func TestServerSessionHandle_RejectsRemovedMethodsOnNewProtocol(t *testing.T) {
 			}
 			if !strings.Contains(jerr.Message, tc.method) {
 				t.Errorf("method %q: message %q does not mention method name", tc.method, jerr.Message)
+			}
+		})
+	}
+}
+
+// TestServerIgnoresRootsListChangedOnNewProtocol verifies that the server does
+// not call RootsListChangedHandler for a notifications/roots/list_changed
+// received on a session negotiated at 2026-07-28, whose schema removes the
+// notification (SEP-2575), and still calls it on earlier versions.
+func TestServerIgnoresRootsListChangedOnNewProtocol(t *testing.T) {
+	for _, tc := range []struct {
+		protocolVersion string
+		wantCalls       int
+	}{
+		{protocolVersion20260728, 0},
+		{protocolVersion20251125, 1},
+	} {
+		t.Run(tc.protocolVersion, func(t *testing.T) {
+			ctx := context.Background()
+
+			var mu sync.Mutex
+			calls := 0
+			s := NewServer(testImpl, &ServerOptions{
+				RootsListChangedHandler: func(context.Context, *RootsListChangedRequest) {
+					mu.Lock()
+					calls++
+					mu.Unlock()
+				},
+			})
+			ct, st := NewInMemoryTransports()
+			ss, err := s.Connect(ctx, st, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ss.Close()
+
+			cs, err := NewClient(testImpl, nil).Connect(ctx, ct, &ClientSessionOptions{ProtocolVersion: tc.protocolVersion})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cs.Close()
+
+			// A call on the new protocol records the session's version on the server.
+			if _, err := cs.ListTools(ctx, nil); err != nil {
+				t.Fatal(err)
+			}
+			// Send the notification directly, bypassing the client-side filter in
+			// Client.AddRoots, to simulate a non-conforming client.
+			if err := handleNotify(ctx, notificationRootsListChanged, newClientRequest(cs, &RootsListChangedParams{})); err != nil {
+				t.Fatal(err)
+			}
+			// The server handles incoming messages in order, so once this call
+			// returns the notification has been processed.
+			if _, err := cs.ListTools(ctx, nil); err != nil {
+				t.Fatal(err)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if calls != tc.wantCalls {
+				t.Errorf("RootsListChangedHandler calls = %d, want %d", calls, tc.wantCalls)
 			}
 		})
 	}
@@ -2367,6 +2427,57 @@ func TestNotifySessionsIsolatesStalledPeer(t *testing.T) {
 	}
 	stalled.Close()
 	stalledConn.Close()
+}
+
+// TestListChangedSkipsSessionsWithoutVersion checks that a list-changed
+// notification is not broadcast to a session whose protocol version is not
+// known yet: a legacy session before initialize, or a 2026-07-28 request not
+// yet handled, whose only stream may be a subscriptions/listen that did not
+// ask for it.
+func TestListChangedSkipsSessionsWithoutVersion(t *testing.T) {
+	ctx := context.Background()
+	server := NewServer(testImpl, nil)
+	ct, st := NewInMemoryTransports()
+	ss, err := server.Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.Close()
+	conn, err := ct.Connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	msgs := make(chan jsonrpc.Message, 10)
+	go func() {
+		defer close(msgs)
+		for {
+			msg, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			msgs <- msg
+		}
+	}()
+
+	server.notifySessions(notificationToolListChanged)
+
+	// Whatever the broadcast wrote to the session arrives before the response
+	// to a request sent after it.
+	ping := &jsonrpc.Request{ID: jsonrpc2.Int64ID(1), Method: methodPing}
+	if err := conn.Write(ctx, ping); err != nil {
+		t.Fatal(err)
+	}
+	for msg := range msgs {
+		if resp, ok := msg.(*jsonrpc.Response); ok && resp.ID == ping.ID {
+			return
+		}
+		if req, ok := msg.(*jsonrpc.Request); ok {
+			t.Errorf("session with no protocol version received %q", req.Method)
+		}
+	}
+	t.Fatal("connection closed before the ping response")
 }
 
 // TestNotifySubscribedSessionsDoesNotShareMeta: caller-supplied non-nil _meta,
@@ -3047,5 +3158,24 @@ func TestNegotiatedLegacyProtocol_NoHandshakeIsLegacy(t *testing.T) {
 				t.Errorf("negotiatedLegacyProtocol() = %t, want %t", got, tt.want)
 			}
 		})
+	}
+}
+
+// TestServerPingRemovedOnNewProtocol verifies that ServerSession.Ping on a
+// session negotiated at 2026-07-28 returns a jsonrpc.Error with
+// CodeMethodNotFound instead of sending the ping method, which the 2026-07-28
+// protocol schema removes.
+func TestServerPingRemovedOnNewProtocol(t *testing.T) {
+	ss := &ServerSession{state: ServerSessionState{NegotiatedProtocolVersion: protocolVersion20260728}}
+	err := ss.Ping(t.Context(), nil)
+	var jsonrpcErr *jsonrpc.Error
+	if !errors.As(err, &jsonrpcErr) {
+		t.Fatalf("Ping on a 2026-07-28 session = %v (%T), want *jsonrpc.Error", err, err)
+	}
+	if jsonrpcErr.Code != jsonrpc.CodeMethodNotFound {
+		t.Errorf("code = %d, want %d", jsonrpcErr.Code, jsonrpc.CodeMethodNotFound)
+	}
+	if got, want := jsonrpcErr.Message, `"ping" is not supported in the new protocol`; got != want {
+		t.Errorf("message = %q, want %q", got, want)
 	}
 }

@@ -14,24 +14,7 @@ import (
 	"time"
 
 	"github.com/Tangerg/go-sdk/internal/json"
-	"github.com/Tangerg/go-sdk/internal/mcpgodebug"
 )
-
-// nomethodnotfoundcodeinerror is a compatibility parameter that restores the
-// pre-fix behavior of [processResult], where wrapped [ErrNotHandled] or
-// [ErrMethodNotFound] errors returned by request handlers were not
-// recognized as "method not found" signals. The original switch statement
-// compared sentinel errors with ==, which never matched errors returned via
-// fmt.Errorf("%w: ...", ErrNotHandled, ...) — including the ones produced
-// by checkRequest. As a result the wire error response carried code 0
-// instead of code -32601. The fix uses errors.Is to recognize wrapped
-// sentinels and append the method name to the message.
-//
-// To restore the previous behavior, set MCPGODEBUG=nomethodnotfoundcodeinerror=1.
-// This option will be removed in a future SDK version.
-// See the documentation for the mcpgodebug package for instructions on how
-// to use it.
-var nomethodnotfoundcodeinerror = mcpgodebug.Value("nomethodnotfoundcodeinerror")
 
 // Connection manages the jsonrpc2 protocol, connecting responses back to their
 // calls. Connection is bidirectional; it does not have a designated server or
@@ -657,6 +640,7 @@ func (c *Connection) acceptRequest(ctx context.Context, msg *Request, preempter 
 	// If the request is a call, add it to the incoming map so it can be
 	// cancelled (or responded) by ID.
 	var err error
+	var duplicateID bool
 	c.updateInFlight(func(s *inFlightState) {
 		if s.incoming >= c.maxIncomingRequests {
 			err = ErrIncomingCapacity
@@ -668,8 +652,8 @@ func (c *Connection) acceptRequest(ctx context.Context, msg *Request, preempter 
 
 		if req.IsCall() {
 			if s.incomingByID[req.ID] != nil {
-				err = fmt.Errorf("%w: request ID %v already in use", ErrInvalidRequest, req.ID)
-				req.ID = ID{} // Don't misattribute this error to the existing request.
+				err = fmt.Errorf("%w: request ID %v already in use", ErrInvalidRequest, req.ID.Raw())
+				duplicateID = true
 				return
 			}
 
@@ -687,6 +671,13 @@ func (c *Connection) acceptRequest(ctx context.Context, msg *Request, preempter 
 	})
 	if req == nil {
 		return err
+	}
+	if duplicateID {
+		go func() {
+			c.writeResponse(req, &Response{Error: err})
+			c.finishIncoming(req)
+		}()
+		return nil
 	}
 	if err != nil {
 		go c.processResult("acceptRequest", req, nil, err)
@@ -779,7 +770,7 @@ func (c *Connection) handleAsync() {
 
 // processResult processes the result of a request and, if appropriate, sends a response.
 func (c *Connection) processResult(from any, req *incomingRequest, result any, err error) error {
-	if nomethodnotfoundcodeinerror != "1" && (errors.Is(err, ErrNotHandled) || errors.Is(err, ErrMethodNotFound)) {
+	if errors.Is(err, ErrNotHandled) || errors.Is(err, ErrMethodNotFound) {
 		err = fmt.Errorf("%w: %q", ErrMethodNotFound, req.Method)
 	}
 
@@ -805,10 +796,7 @@ func (c *Connection) processResult(from any, req *incomingRequest, result any, e
 		c.updateInFlight(func(s *inFlightState) {
 			delete(s.incomingByID, req.ID)
 		})
-		writeErr := c.write(notDone{req.ctx}, response)
-		if writeErr != nil && c.onResponseWriteError != nil {
-			c.onResponseWriteError(req.Request, writeErr)
-		}
+		writeErr := c.writeResponse(req, response)
 		if err == nil {
 			err = writeErr
 		}
@@ -824,15 +812,27 @@ func (c *Connection) processResult(from any, req *incomingRequest, result any, e
 		// (Is this the right label to attach to the log?)
 	}
 
-	// Cancel the request to free any associated resources.
+	c.finishIncoming(req)
+	return nil
+}
+
+func (c *Connection) writeResponse(req *incomingRequest, resp *Response) error {
+	writeErr := c.write(notDone{req.ctx}, resp)
+	if writeErr != nil && c.onResponseWriteError != nil {
+		c.onResponseWriteError(req.Request, writeErr)
+	}
+	return writeErr
+}
+
+// finishIncoming cancels the request to free any associated resources.
+func (c *Connection) finishIncoming(req *incomingRequest) {
 	req.cancel(nil)
 	c.updateInFlight(func(s *inFlightState) {
 		if s.incoming == 0 {
-			panic("jsonrpc2: processResult called when incoming count is already zero")
+			panic("jsonrpc2: finishIncoming called when incoming count is already zero")
 		}
 		s.incoming--
 	})
-	return nil
 }
 
 // write is used by all things that write outgoing messages, including replies.

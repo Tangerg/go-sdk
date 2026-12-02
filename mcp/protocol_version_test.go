@@ -51,73 +51,71 @@ func (c *versionProjectionConnection) DropResponse(id jsonrpc.ID) {
 	}
 }
 
-func TestNegotiatedClientVersionControlsCancellationThroughWrappers(t *testing.T) {
-	for _, version := range []string{protocolVersion20251125, protocolVersion20260728} {
-		t.Run(version, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				started := make(chan struct{})
-				cancelled := make(chan error, 1)
-				var calls atomic.Int32
-				session, peer := protocolClient(t, ClientOptions{MaxIncomingRequests: 1}, version, func(client *Client) {
-					client.AddReceivingMiddleware(func(next MethodHandler) MethodHandler {
-						return func(ctx context.Context, method string, request Request) (Result, error) {
-							if method == methodPing && calls.Add(1) == 1 {
-								close(started)
-								<-ctx.Done()
-								cancelled <- context.Cause(ctx)
-								return nil, context.Cause(ctx)
-							}
-							return next(ctx, method, request)
-						}
-					})
-				})
-				if session.InitializeResult().ProtocolVersion != version {
-					t.Fatalf("negotiated %s, want %s", session.InitializeResult().ProtocolVersion, version)
-				}
-				original := &jsonrpc.Request{ID: jsonrpc2.Int64ID(1), Method: methodPing}
-				if err := writeCapacityMessage(peer, original); err != nil {
-					t.Fatal(err)
-				}
-				<-started
-				cancellation, err := jsonrpc2.NewNotification(notificationCancelled, &CancelledParams{RequestID: original.ID.Raw()})
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := writeCapacityMessage(peer, cancellation); err != nil {
-					t.Fatal(err)
-				}
-				if err := <-cancelled; !errors.Is(err, context.Canceled) {
-					t.Fatalf("original request was not cancelled: %v", err)
-				}
-				reader := bufio.NewReader(peer)
-				if version < protocolVersion20260728 {
-					line, err := reader.ReadBytes('\n')
-					if err != nil {
-						t.Fatal(err)
+// On 2026-07-28 the client rejects every standalone server request before
+// dispatch, so only a legacy session can have a client-side request to cancel.
+// TestNegotiatedClientVersionRejectsUnsupportedBatching covers the projection
+// through the same wrappers on 2026-07-28.
+func TestLegacyClientVersionAnswersCancelledRequestThroughWrappers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan struct{})
+		cancelled := make(chan error, 1)
+		var calls atomic.Int32
+		session, peer := protocolClient(t, ClientOptions{MaxIncomingRequests: 1}, protocolVersion20251125, func(client *Client) {
+			client.AddReceivingMiddleware(func(next MethodHandler) MethodHandler {
+				return func(ctx context.Context, method string, request Request) (Result, error) {
+					if method == methodPing && calls.Add(1) == 1 {
+						close(started)
+						<-ctx.Done()
+						cancelled <- context.Cause(ctx)
+						return nil, context.Cause(ctx)
 					}
-					message, err := jsonrpc.DecodeMessage(line)
-					if response, ok := message.(*jsonrpc.Response); err != nil || !ok || response.ID != original.ID || response.Error == nil {
-						t.Fatalf("legacy cancellation lost its original response: %+v %v", message, err)
-					}
-				}
-				synctest.Wait()
-				if err := writeCapacityMessage(peer, &jsonrpc.Request{ID: jsonrpc2.Int64ID(2), Method: methodPing}); err != nil {
-					t.Fatal(err)
-				}
-				line, err := reader.ReadBytes('\n')
-				if err != nil {
-					t.Fatal(err)
-				}
-				message, err := jsonrpc.DecodeMessage(line)
-				if response, ok := message.(*jsonrpc.Response); err != nil || !ok || response.ID != jsonrpc2.Int64ID(2) || response.Error != nil {
-					t.Fatalf("cancelled reply survived or original slot remained held: %+v %v", message, err)
-				}
-				if err := session.Close(); err != nil {
-					t.Fatal(err)
+					return next(ctx, method, request)
 				}
 			})
 		})
-	}
+		if got := session.InitializeResult().ProtocolVersion; got != protocolVersion20251125 {
+			t.Fatalf("negotiated %s, want %s", got, protocolVersion20251125)
+		}
+		original := &jsonrpc.Request{ID: jsonrpc2.Int64ID(1), Method: methodPing}
+		if err := writeCapacityMessage(peer, original); err != nil {
+			t.Fatal(err)
+		}
+		<-started
+		cancellation, err := jsonrpc2.NewNotification(notificationCancelled, &CancelledParams{RequestID: original.ID.Raw()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeCapacityMessage(peer, cancellation); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-cancelled; !errors.Is(err, context.Canceled) {
+			t.Fatalf("original request was not cancelled: %v", err)
+		}
+		reader := bufio.NewReader(peer)
+		line, err := reader.ReadBytes('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		message, err := jsonrpc.DecodeMessage(line)
+		if response, ok := message.(*jsonrpc.Response); err != nil || !ok || response.ID != original.ID || response.Error == nil {
+			t.Fatalf("legacy cancellation lost its original response: %+v %v", message, err)
+		}
+		synctest.Wait()
+		if err := writeCapacityMessage(peer, &jsonrpc.Request{ID: jsonrpc2.Int64ID(2), Method: methodPing}); err != nil {
+			t.Fatal(err)
+		}
+		line, err = reader.ReadBytes('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		message, err = jsonrpc.DecodeMessage(line)
+		if response, ok := message.(*jsonrpc.Response); err != nil || !ok || response.ID != jsonrpc2.Int64ID(2) || response.Error != nil {
+			t.Fatalf("original slot remained held: %+v %v", message, err)
+		}
+		if err := session.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestNegotiatedClientVersionRejectsUnsupportedBatching(t *testing.T) {

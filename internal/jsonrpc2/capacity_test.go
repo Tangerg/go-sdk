@@ -206,6 +206,10 @@ func TestDuplicateRequestDoesNotReplaceOriginalCapacityOwner(t *testing.T) {
 		var original *incomingRequest
 		conn.updateInFlight(func(s *inFlightState) { original = s.incomingByID[Int64ID(1)] })
 		transport.in <- &Request{ID: Int64ID(1), Method: "duplicate"}
+		// The duplicate holds its own slot until its ID-less error reply is written.
+		if reply, ok := (<-transport.out).(*Response); !ok || reply.ID.IsValid() || !errors.Is(reply.Error, ErrInvalidRequest) {
+			t.Fatalf("duplicate reply = %#v, want an invalid-request error without an ID", reply)
+		}
 		synctest.Wait()
 		conn.updateInFlight(func(s *inFlightState) {
 			if s.incoming != 1 || s.incomingByID[Int64ID(1)] != original || len(s.handlerQueue) != 0 {
