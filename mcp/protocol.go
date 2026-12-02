@@ -398,7 +398,14 @@ type CallToolResult struct {
 	// Its only use is in server sending middleware, where it can be accessed
 	// with getError.
 	err error
+	// raw is the result object exactly as received; see [CallToolResult.Raw].
+	raw json.RawMessage
 }
+
+// Raw returns the result object exactly as the client received it, including
+// fields and content kinds this type does not model. It returns nil for a
+// result that was constructed rather than decoded.
+func (r *CallToolResult) Raw() json.RawMessage { return r.raw }
 
 // SetError sets the error for the tool result and sets IsError to true.
 // If Content has not already been populated, it is set to the error text.
@@ -484,6 +491,7 @@ func (x *CallToolResult) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	wire.res.resultType = wire.ResultType
+	wire.res.raw = append(json.RawMessage(nil), data...)
 	*x = CallToolResult(wire.res)
 	return nil
 }

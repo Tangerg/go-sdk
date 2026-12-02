@@ -1376,3 +1376,17 @@ func TestToolAnnotations_MarshalJSON(t *testing.T) {
 		})
 	}
 }
+
+func TestCallToolResultRawKeepsTheReceivedObject(t *testing.T) {
+	received := `{"content":[{"type":"text","text":"done"}],"isError":false,"vendorExtension":{"kept":true}}`
+	var result CallToolResult
+	if err := json.Unmarshal([]byte(received), &result); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(result.Raw()); got != received {
+		t.Errorf("Raw() = %s, want %s", got, received)
+	}
+	if constructed := (&CallToolResult{}).Raw(); constructed != nil {
+		t.Errorf("constructed result has raw bytes %s", constructed)
+	}
+}
