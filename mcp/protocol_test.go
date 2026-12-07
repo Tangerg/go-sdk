@@ -1297,6 +1297,16 @@ func TestElicitationReplyPreservesSubmittedJSON(t *testing.T) {
 	}
 }
 
+func TestElicitationRejectsNullSubmittedContent(t *testing.T) {
+	for _, action := range []string{"accept", "decline", "cancel"} {
+		wire := []byte(`{"answer":{"action":"` + action + `","content":null}}`)
+		var replies InputResponseMap
+		if err := json.Unmarshal(wire, &replies); err == nil {
+			t.Errorf("decoded explicit null as absent content for %s", action)
+		}
+	}
+}
+
 func TestContentUnmarshal(t *testing.T) {
 	// Verify that types with a Content field round-trip properly.
 	roundtrip := func(in, out any) {

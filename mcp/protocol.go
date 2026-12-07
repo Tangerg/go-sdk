@@ -2281,6 +2281,22 @@ func (x *ElicitParams) inferElicitMode() *ElicitParams {
 	return &x2
 }
 
+// ElicitContent is a submitted JSON object. An empty object is a submission.
+// Received numbers retain their JSON precision.
+type ElicitContent map[string]any
+
+func (c *ElicitContent) UnmarshalJSON(data []byte) error {
+	var fields map[string]any
+	if err := internaljson.UnmarshalUseNumber(data, &fields); err != nil {
+		return err
+	}
+	if fields == nil {
+		return fmt.Errorf("elicitation content must be an object")
+	}
+	*c = fields
+	return nil
+}
+
 // The client's response to an elicitation/create request from the server.
 type ElicitResult struct {
 	// This property is reserved by the protocol to allow clients and servers to
@@ -2292,15 +2308,13 @@ type ElicitResult struct {
 	// - "cancel": User dismissed without making an explicit choice
 	Action string `json:"action"`
 	// The submitted form data, only present when action is "accept".
-	// Received numbers are json.Number so the answer retains the precision of
-	// the requested schema. An empty submitted object is distinct from no content.
-	Content map[string]any `json:"content,omitzero"`
+	Content ElicitContent `json:"content,omitzero"`
 }
 
 func (x *ElicitResult) UnmarshalJSON(data []byte) error {
 	type wireElicitResult ElicitResult
 	var wire wireElicitResult
-	if err := internaljson.UnmarshalUseNumber(data, &wire); err != nil {
+	if err := internaljson.Unmarshal(data, &wire); err != nil {
 		return err
 	}
 	*x = ElicitResult(wire)

@@ -1939,7 +1939,7 @@ func TestElicitationDefaultValues(t *testing.T) {
 	testcases := []struct {
 		name     string
 		schema   *jsonschema.Schema
-		expected map[string]any
+		expected ElicitContent
 	}{
 		{
 			name: "boolean with default",
