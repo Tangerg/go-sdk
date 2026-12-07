@@ -1276,6 +1276,27 @@ func TestInputResponseMapJSON(t *testing.T) {
 	}
 }
 
+func TestElicitationReplyPreservesSubmittedJSON(t *testing.T) {
+	for _, wire := range []string{
+		`{"answer":{"action":"accept","content":{}}}`,
+		`{"answer":{"action":"accept","content":{"fraction":0.123456789012345678901,"integer":9007199254740993}}}`,
+		`{"answer":{"action":"decline"}}`,
+		`{"answer":{"action":"cancel"}}`,
+	} {
+		var replies InputResponseMap
+		if err := json.Unmarshal([]byte(wire), &replies); err != nil {
+			t.Fatal(err)
+		}
+		got, err := json.Marshal(replies)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != wire {
+			t.Errorf("round trip: got %s, want %s", got, wire)
+		}
+	}
+}
+
 func TestContentUnmarshal(t *testing.T) {
 	// Verify that types with a Content field round-trip properly.
 	roundtrip := func(in, out any) {

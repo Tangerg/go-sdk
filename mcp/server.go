@@ -2062,31 +2062,15 @@ func (ss *ServerSession) Elicit(ctx context.Context, params *ElicitParams) (*Eli
 		return nil, err
 	}
 
-	if res.Action != "accept" || res.Content == nil {
-		return res, nil
-	}
-
-	if params.RequestedSchema == nil {
+	if res.Action != "accept" || res.Content == nil || params.RequestedSchema == nil {
 		return res, nil
 	}
 	schema, err := validateElicitSchema(params.RequestedSchema)
 	if err != nil {
 		return nil, err
 	}
-	if schema == nil {
-		return res, nil
-	}
-
-	resolved, err := schema.Resolve(nil)
-	if err != nil {
+	if err := schema.admit(res); err != nil {
 		return nil, err
-	}
-	if err := resolved.Validate(res.Content); err != nil {
-		return nil, fmt.Errorf("elicitation result content does not match requested schema: %v", err)
-	}
-	err = resolved.ApplyDefaults(&res.Content)
-	if err != nil {
-		return nil, fmt.Errorf("failed to apply schema defaults to elicitation result: %v", err)
 	}
 
 	return res, nil

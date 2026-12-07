@@ -6,6 +6,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -308,6 +309,40 @@ func TestElicitationNoValidationWithoutAccept(t *testing.T) {
 
 			if res.Action != tc.wantAction {
 				t.Errorf("Expected action %q, got %q", tc.wantAction, res.Action)
+			}
+		})
+	}
+}
+
+func TestElicitExactNumberBoundaries(t *testing.T) {
+	schema := json.RawMessage(`{"type":"object","properties":{"integer":{"type":"integer","minimum":9007199254740993,"maximum":9007199254740993},"fraction":{"type":"number","default":0.123456789012345678901}},"required":["integer"]}`)
+	for _, n := range []json.Number{"9007199254740992", "9007199254740993", "9007199254740994"} {
+		t.Run(n.String(), func(t *testing.T) {
+			ctx := t.Context()
+			ct, st := NewInMemoryTransports()
+			server := NewServer(testImpl, nil)
+			ss, err := server.Connect(ctx, st, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ss.Close()
+			client := NewClient(testImpl, &ClientOptions{ElicitationHandler: func(context.Context, *ElicitRequest) (*ElicitResult, error) {
+				return &ElicitResult{Action: "accept", Content: map[string]any{"integer": n}}, nil
+			}})
+			cs, err := client.Connect(ctx, ct, &ClientSessionOptions{ProtocolVersion: protocolVersion20251125})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cs.Close()
+			reply, err := ss.Elicit(ctx, &ElicitParams{Message: "Number?", RequestedSchema: schema})
+			if n != "9007199254740993" {
+				if err == nil || errorCode(err) != jsonrpc.CodeInvalidParams {
+					t.Fatalf("out-of-range number admitted: %+v, %v", reply, err)
+				}
+				return
+			}
+			if err != nil || reply.Content["integer"] != n || reply.Content["fraction"] != json.Number("0.123456789012345678901") {
+				t.Fatalf("numeric answer or default changed: %+v, %v", reply, err)
 			}
 		})
 	}

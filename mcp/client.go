@@ -6,6 +6,7 @@ package mcp
 
 import (
 	"context"
+	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"iter"
@@ -816,19 +817,8 @@ func (c *Client) elicit(ctx context.Context, req *ElicitRequest) (*ElicitResult,
 		if res == nil {
 			return nil, fmt.Errorf("%w: ElicitationHandler returned a nil result", jsonrpc2.ErrInternal)
 		}
-		// Validate elicitation result content against requested schema.
-		if res.Action == "accept" && schema != nil && res.Content != nil {
-			resolved, err := schema.Resolve(nil)
-			if err != nil {
-				return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: fmt.Sprintf("failed to resolve requested schema: %v", err)}
-			}
-			if err := resolved.Validate(res.Content); err != nil {
-				return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: fmt.Sprintf("elicitation result content does not match requested schema: %v", err)}
-			}
-			err = resolved.ApplyDefaults(&res.Content)
-			if err != nil {
-				return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: fmt.Sprintf("failed to apply schema defaults to elicitation result: %v", err)}
-			}
+		if err := schema.admit(res); err != nil {
+			return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: err.Error()}
 		}
 		return res, nil
 	case "url":
@@ -851,13 +841,17 @@ func (c *Client) elicit(ctx context.Context, req *ElicitRequest) (*ElicitResult,
 
 // validateElicitSchema validates that the schema conforms to MCP elicitation schema requirements.
 // Per the MCP specification, elicitation schemas are limited to flat objects with primitive properties only.
-func validateElicitSchema(wireSchema any) (*jsonschema.Schema, error) {
+func validateElicitSchema(wireSchema any) (*elicitationSchema, error) {
 	if wireSchema == nil {
 		return nil, nil // nil schema is allowed
 	}
 
+	raw, err := stdjson.Marshal(wireSchema)
+	if err != nil {
+		return nil, err
+	}
 	var schema *jsonschema.Schema
-	if err := remarshal(wireSchema, &schema); err != nil {
+	if err := json.Unmarshal(raw, &schema); err != nil {
 		return nil, err
 	}
 	if schema == nil {
@@ -882,7 +876,7 @@ func validateElicitSchema(wireSchema any) (*jsonschema.Schema, error) {
 		}
 	}
 
-	return schema, nil
+	return compileElicitationSchema(raw)
 }
 
 // validateElicitProperty validates a single property in an elicitation schema.
@@ -896,7 +890,7 @@ func validateElicitProperty(propName string, propSchema *jsonschema.Schema) erro
 	case "string":
 		return validateElicitStringProperty(propName, propSchema)
 	case "number", "integer":
-		return validateElicitNumberProperty(propName, propSchema)
+		return nil // The compiled form checks exact bounds and defaults.
 	case "boolean":
 		return validateElicitBooleanProperty(propName, propSchema)
 	case "array":
@@ -972,23 +966,6 @@ func validateElicitStringProperty(propName string, propSchema *jsonschema.Schema
 	}
 
 	return validateDefaultProperty[string](propName, propSchema)
-}
-
-// validateElicitNumberProperty validates number and integer-type properties.
-func validateElicitNumberProperty(propName string, propSchema *jsonschema.Schema) error {
-	if propSchema.Minimum != nil && propSchema.Maximum != nil {
-		if *propSchema.Maximum < *propSchema.Minimum {
-			return fmt.Errorf("elicit schema property %q has maximum %g less than minimum %g", propName, *propSchema.Maximum, *propSchema.Minimum)
-		}
-	}
-
-	intDefaultError := validateDefaultProperty[int](propName, propSchema)
-	floatDefaultError := validateDefaultProperty[float64](propName, propSchema)
-	if intDefaultError != nil && floatDefaultError != nil {
-		return fmt.Errorf("elicit schema property %q has default value that cannot be interpreted as an int or float", propName)
-	}
-
-	return nil
 }
 
 // validateElicitArrayProperty validates multi-select enum properties.

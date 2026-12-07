@@ -1563,7 +1563,7 @@ func TestElicitationSchemaValidation(t *testing.T) {
 					"enabled": {Type: "integer", Default: json.RawMessage("true")},
 				},
 			},
-			expectedError: "elicit schema property \"enabled\" has default value that cannot be interpreted as an int or float",
+			expectedError: "elicit schema property \"enabled\" has invalid default:",
 		},
 		{
 			name: "number with invalid default",
@@ -1573,7 +1573,7 @@ func TestElicitationSchemaValidation(t *testing.T) {
 					"enabled": {Type: "number", Default: json.RawMessage("true")},
 				},
 			},
-			expectedError: "elicit schema property \"enabled\" has default value that cannot be interpreted as an int or float",
+			expectedError: "elicit schema property \"enabled\" has invalid default:",
 		},
 		{
 			name: "enum with mismatched enumNames length",
@@ -1758,7 +1758,7 @@ func TestElicitContentValidation(t *testing.T) {
 					},
 				},
 			},
-			expectedError: "oneOf: did not validate against any of",
+			expectedError: "'oneOf' failed, none matched",
 		},
 		{
 			name: "string enum with schema matching content",
@@ -1969,7 +1969,7 @@ func TestElicitationDefaultValues(t *testing.T) {
 					"key": {Type: "integer", Default: json.RawMessage("123")},
 				},
 			},
-			expected: map[string]any{"key": float64(123), "default": "response"},
+			expected: map[string]any{"key": json.Number("123"), "default": "response"},
 		},
 		{
 			name: "number with default",
@@ -1979,7 +1979,7 @@ func TestElicitationDefaultValues(t *testing.T) {
 					"key": {Type: "number", Default: json.RawMessage("89.7")},
 				},
 			},
-			expected: map[string]any{"key": float64(89.7), "default": "response"},
+			expected: map[string]any{"key": json.Number("89.7"), "default": "response"},
 		},
 		{
 			name: "enum with default",

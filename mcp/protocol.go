@@ -2292,8 +2292,19 @@ type ElicitResult struct {
 	// - "cancel": User dismissed without making an explicit choice
 	Action string `json:"action"`
 	// The submitted form data, only present when action is "accept".
-	// Contains values matching the requested schema.
-	Content map[string]any `json:"content,omitempty"`
+	// Received numbers are json.Number so the answer retains the precision of
+	// the requested schema. An empty submitted object is distinct from no content.
+	Content map[string]any `json:"content,omitzero"`
+}
+
+func (x *ElicitResult) UnmarshalJSON(data []byte) error {
+	type wireElicitResult ElicitResult
+	var wire wireElicitResult
+	if err := internaljson.UnmarshalUseNumber(data, &wire); err != nil {
+		return err
+	}
+	*x = ElicitResult(wire)
+	return nil
 }
 
 func (*ElicitResult) isResult()        {}
