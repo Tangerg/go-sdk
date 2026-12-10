@@ -21,6 +21,12 @@ type (
 	Error = jsonrpc2.WireError
 )
 
+// ErrRejected, wrapped by an error a transport's Write returns, means the
+// transport refused that one message, for example because it exceeds the
+// transport's frame budget, without writing any of it. The connection stays
+// usable and the caller of the request receives the error.
+var ErrRejected = jsonrpc2.ErrRejected
+
 // MakeID coerces the given Go value to an ID. The value should be the JSON
 // decoding of a Request identifier: nil, float64, json.Number, or string.
 // Decoding with json.Number keeps integer IDs above 2^53 exact; a json.Number
