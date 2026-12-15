@@ -8,8 +8,10 @@ package json
 
 import (
 	"bytes"
+	stdjson "encoding/json"
 	"fmt"
 	"io"
+	"unicode/utf8"
 
 	"github.com/segmentio/encoding/json"
 )
@@ -120,4 +122,42 @@ func checkMaxDepth(data []byte, maxDepth int) error {
 		}
 	}
 	return nil
+}
+
+// Object decodes one complete object without losing duplicate names or
+// conflating omitted members with JSON null.
+func Object(data []byte) (map[string]stdjson.RawMessage, error) {
+	if err := checkMaxDepth(data, defaultMaxDepth); err != nil {
+		return nil, err
+	}
+	if !utf8.Valid(data) {
+		return nil, fmt.Errorf("invalid UTF-8")
+	}
+	d := stdjson.NewDecoder(bytes.NewReader(data))
+	if t, err := d.Token(); err != nil || t != stdjson.Delim('{') {
+		return nil, fmt.Errorf("expected a JSON object")
+	}
+	fields := make(map[string]stdjson.RawMessage)
+	for d.More() {
+		t, err := d.Token()
+		if err != nil {
+			return nil, err
+		}
+		key, ok := t.(string)
+		if !ok || fields[key] != nil {
+			return nil, fmt.Errorf("invalid or duplicate member %q", key)
+		}
+		var value stdjson.RawMessage
+		if err := d.Decode(&value); err != nil {
+			return nil, err
+		}
+		fields[key] = value
+	}
+	if _, err := d.Token(); err != nil {
+		return nil, err
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return nil, fmt.Errorf("unexpected data after object")
+	}
+	return fields, nil
 }

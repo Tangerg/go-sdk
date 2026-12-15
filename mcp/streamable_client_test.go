@@ -2092,16 +2092,19 @@ func TestStreamableClientHandlerErrorPropagation(t *testing.T) {
 		callBody         string // response body for the tools/call ("" for empty; may be a JSON-RPC error)
 		fatalNewErrors   bool   // if true, sets fatalnewprotocolerrors="1" for the duration of the test
 		protocolVersion  string // defaults to protocolVersion20260728
-		wantErrRejected  bool   // whether the returned error should match errors.Is(err, jsonrpc2.ErrRejected)
 		wantSessionAlive bool   // whether a subsequent call on the same session should succeed
 	}{
 		{
+			name:       "remote error code cannot signal a local rejection",
+			callStatus: http.StatusBadRequest, callBody: jsonRPCErrorBody(1, -32005, "rejected by transport"), wantSessionAlive: true,
+		}, {
+			name: "transient status after dispatch", callStatus: http.StatusServiceUnavailable, wantSessionAlive: true,
+		}, {
 			// SEP-2575 §"Missing Required Capabilities": server returns
 			// -32021 at HTTP 400. Session must survive.
 			name:             "400 with JSON-RPC error body (default)",
 			callStatus:       http.StatusBadRequest,
 			callBody:         jsonRPCErrorBody(1, CodeMissingRequiredClientCapabilities, "missing capability"),
-			wantErrRejected:  true,
 			wantSessionAlive: true,
 		},
 		{
@@ -2110,7 +2113,6 @@ func TestStreamableClientHandlerErrorPropagation(t *testing.T) {
 			name:             "400 with plain-text body",
 			callStatus:       http.StatusBadRequest,
 			callBody:         "Bad Request",
-			wantErrRejected:  true,
 			wantSessionAlive: true,
 		},
 		{
@@ -2118,7 +2120,6 @@ func TestStreamableClientHandlerErrorPropagation(t *testing.T) {
 			callStatus:       http.StatusBadRequest,
 			callBody:         "Bad Request",
 			protocolVersion:  protocolVersion20251125,
-			wantErrRejected:  false,
 			wantSessionAlive: false,
 		},
 		{
@@ -2126,7 +2127,6 @@ func TestStreamableClientHandlerErrorPropagation(t *testing.T) {
 			callStatus:       http.StatusBadRequest,
 			callBody:         "Bad Request",
 			fatalNewErrors:   true,
-			wantErrRejected:  false,
 			wantSessionAlive: false,
 		},
 		{
@@ -2136,7 +2136,6 @@ func TestStreamableClientHandlerErrorPropagation(t *testing.T) {
 			name:             "404 with JSON-RPC MethodNotFound body",
 			callStatus:       http.StatusNotFound,
 			callBody:         jsonRPCErrorBody(1, jsonrpc.CodeMethodNotFound, `method not found: "tools/call"`),
-			wantErrRejected:  true,
 			wantSessionAlive: true,
 		},
 		{
@@ -2146,7 +2145,6 @@ func TestStreamableClientHandlerErrorPropagation(t *testing.T) {
 			callStatus:       http.StatusNotFound,
 			callBody:         "",
 			fatalNewErrors:   true,
-			wantErrRejected:  false,
 			wantSessionAlive: false,
 		},
 		{
@@ -2155,14 +2153,12 @@ func TestStreamableClientHandlerErrorPropagation(t *testing.T) {
 			name:             "404 with empty body",
 			callStatus:       http.StatusNotFound,
 			callBody:         "",
-			wantErrRejected:  true,
 			wantSessionAlive: true,
 		},
 		{
 			name:             "200 with invalid JSON body",
 			callStatus:       http.StatusOK,
 			callBody:         "not JSON",
-			wantErrRejected:  false,
 			wantSessionAlive: true,
 		},
 		{
@@ -2170,7 +2166,6 @@ func TestStreamableClientHandlerErrorPropagation(t *testing.T) {
 			callStatus:       http.StatusOK,
 			callBody:         "not JSON",
 			fatalNewErrors:   true,
-			wantErrRejected:  false,
 			wantSessionAlive: false,
 		},
 	}
@@ -2246,8 +2241,13 @@ func TestStreamableClientHandlerErrorPropagation(t *testing.T) {
 			if err == nil {
 				t.Fatal("first CallTool succeeded unexpectedly, want error")
 			}
-			if got := errors.Is(err, jsonrpc2.ErrRejected); got != test.wantErrRejected {
-				t.Errorf("errors.Is(err, ErrRejected) = %v, want %v (err = %v)", got, test.wantErrRejected, err)
+			if errors.Is(err, jsonrpc2.ErrRejected) {
+				t.Errorf("a received HTTP response cannot prove a write was rejected: %v", err)
+			}
+			if test.callStatus >= 400 {
+				if status, ok := errors.AsType[*HTTPError](err); !ok || status.StatusCode != test.callStatus {
+					t.Errorf("missing HTTP status %d: %v", test.callStatus, err)
+				}
 			}
 
 			// Second call: verifies whether the session survived.
@@ -2503,5 +2503,71 @@ func TestStreamableClientRedirects(t *testing.T) {
 	}
 	if _, err := session.ListTools(ctx, nil); err != nil {
 		t.Errorf("ListTools() after the unfollowed redirect: %v", err)
+	}
+}
+
+type requestOAuth struct {
+	mockOAuthHandler
+	inspect func(context.Context) error
+}
+
+func (h *requestOAuth) TokenSource(ctx context.Context) (oauth2.TokenSource, error) {
+	return nil, h.inspect(ctx)
+}
+
+func TestStreamableWriteEvidence(t *testing.T) {
+	received := make(chan string, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		received <- string(data)
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		conn.Close()
+	}))
+	defer server.Close()
+	auth := new(requestOAuth)
+	tr := &StreamableClientTransport{Endpoint: server.URL, OAuthHandler: auth, DisableStandaloneSSE: true}
+	conn, err := tr.Connect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	refusal := errors.New("token unavailable")
+	auth.inspect = func(got context.Context) error {
+		want, _ := ctx.Deadline()
+		if deadline, ok := got.Deadline(); !ok || !deadline.Equal(want) {
+			t.Error("request deadline lost during authorization")
+		}
+		conn.SessionID()
+		return refusal
+	}
+	req := &jsonrpc.Request{ID: jsonrpc2.Int64ID(1), Method: "ping"}
+	if err := conn.Write(ctx, req); !errors.Is(err, refusal) || !errors.Is(err, jsonrpc.ErrRejected) {
+		t.Fatalf("before dispatch: %v", err)
+	}
+	if len(received) != 0 {
+		t.Fatal("sent despite failed token lookup")
+	}
+	auth.inspect = func(context.Context) error { return nil }
+	err = conn.Write(ctx, req)
+	if err == nil || errors.Is(err, jsonrpc.ErrRejected) {
+		t.Fatalf("lost response: %v", err)
+	}
+	select {
+	case body := <-received:
+		if !strings.Contains(body, `"method":"ping"`) {
+			t.Fatalf("unexpected body %q", body)
+		}
+	case <-ctx.Done():
+		t.Fatal("server never received the request")
 	}
 }

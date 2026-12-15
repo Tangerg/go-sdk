@@ -22,7 +22,7 @@ import (
 // [github.com/Tangerg/go-sdk/mcp.StreamableClientTransport]
 // for an example.
 type OAuthHandler interface {
-	// TokenSource returns a token source to be used for outgoing requests.
+	// TokenSource receives the outgoing request context. Calls may overlap.
 	// Returned token source might be nil. In that case, the transport will not
 	// add any authorization headers to the request.
 	TokenSource(context.Context) (oauth2.TokenSource, error)

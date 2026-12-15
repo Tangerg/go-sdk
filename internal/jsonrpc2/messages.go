@@ -34,14 +34,13 @@ func MakeID(v any) (ID, error) {
 	case nil:
 		return ID{}, nil
 	case float64:
-		return Int64ID(int64(v)), nil
+		if v >= -1<<63 && v < 1<<63 && float64(int64(v)) == v {
+			return Int64ID(int64(v)), nil
+		}
+		return ID{}, fmt.Errorf("%w: invalid numeric ID %v", ErrParse, v)
 	case json.Number:
 		if i, err := v.Int64(); err == nil {
 			return Int64ID(i), nil
-		}
-		// Fallback to maintain backward compatibility
-		if f, err := v.Float64(); err == nil {
-			return Int64ID(int64(f)), nil
 		}
 		return ID{}, fmt.Errorf("%w: invalid numeric ID %q", ErrParse, v)
 	case string:
@@ -120,7 +119,7 @@ func (msg *Request) IsCall() bool { return msg.ID.IsValid() }
 
 func (msg *Request) marshal(to *wireCombined) {
 	to.ID = msg.ID.value
-	to.Method = msg.Method
+	to.Method = &msg.Method
 	to.Params = msg.Params
 }
 
@@ -134,7 +133,12 @@ func NewResponse(id ID, result any, rerr error) (*Response, error) {
 func (msg *Response) marshal(to *wireCombined) {
 	to.ID = msg.ID.value
 	to.Error = toWireError(msg.Error)
-	to.Result = msg.Result
+	if msg.Error == nil {
+		to.Result = msg.Result
+		if len(to.Result) == 0 {
+			to.Result = json.RawMessage("null")
+		}
+	}
 }
 
 func toWireError(err error) *WireError {
@@ -182,67 +186,67 @@ func EncodeIndent(msg Message, prefix, indent string) ([]byte, error) {
 	return bytes.TrimRight(buf.Bytes(), "\n"), nil
 }
 
-// wireDecode is the decode form of [wireCombined]. Method is a [json.RawMessage]
-// so we can tell whether the "method" key was present on the wire, including
-// when its value is the empty string (see go-sdk#976).
-type wireDecode struct {
-	VersionTag string          `json:"jsonrpc"`
-	ID         json.RawMessage `json:"id,omitempty"`
-	Method     json.RawMessage `json:"method"`
-	Params     json.RawMessage `json:"params,omitempty"`
-	Result     json.RawMessage `json:"result,omitempty"`
-	Error      *WireError      `json:"error,omitempty"`
-}
-
 func DecodeMessage(data []byte) (Message, error) {
-	msg := wireDecode{}
-	if err := internaljson.Unmarshal(data, &msg); err != nil {
+	fields, err := internaljson.Object(data)
+	if err != nil {
 		return nil, fmt.Errorf("unmarshaling jsonrpc message: %w", err)
 	}
-	if msg.VersionTag != wireVersion {
-		return nil, fmt.Errorf("invalid message version tag %q; expected %q", msg.VersionTag, wireVersion)
+	var version string
+	if json.Unmarshal(fields["jsonrpc"], &version) != nil || version != wireVersion {
+		return nil, fmt.Errorf("invalid message version tag %q; expected %q", version, wireVersion)
+	}
+	for key := range fields {
+		switch key {
+		case "jsonrpc", "id", "method", "params", "result", "error":
+		default:
+			return nil, fmt.Errorf("%w: unknown member %q", ErrInvalidRequest, key)
+		}
 	}
 	var id ID
-	if len(msg.ID) > 0 {
-		// UseNumber keeps a numeric ID exact (see MakeID).
-		var rawID any
-		if err := internaljson.UnmarshalUseNumber(msg.ID, &rawID); err != nil {
+	if raw := fields["id"]; raw != nil {
+		var value any
+		if err := internaljson.UnmarshalUseNumber(raw, &value); err != nil {
 			return nil, fmt.Errorf("unmarshaling jsonrpc message: %w", err)
 		}
-		var err error
-		id, err = MakeID(rawID)
+		id, err = MakeID(value)
 		if err != nil {
 			return nil, err
 		}
-	}
-	if len(msg.Method) > 0 {
-		// The "method" key was present. Decode its value (including "").
-		var method string
-		if err := internaljson.Unmarshal(msg.Method, &method); err != nil {
-			return nil, fmt.Errorf("unmarshaling jsonrpc message: %w", err)
-		}
-		return &Request{
-			Method: method,
-			ID:     id,
-			Params: msg.Params,
-		}, nil
-	}
-	// no method key, should be a response
-	if !id.IsValid() {
-		// Allow error-only responses with an omitted ID.
-		if len(msg.ID) > 0 || msg.Error == nil || len(msg.Result) > 0 {
+		if !id.IsValid() {
 			return nil, ErrInvalidRequest
 		}
 	}
-	resp := &Response{
-		ID:     id,
-		Result: msg.Result,
+	result, failure, params := fields["result"], fields["error"], fields["params"]
+	if method := fields["method"]; method != nil {
+		if result != nil || failure != nil || method[0] != '"' {
+			return nil, ErrInvalidRequest
+		}
+		if params != nil && params[0] != '{' && params[0] != '[' && !bytes.Equal(params, []byte("null")) {
+			return nil, ErrInvalidRequest
+		}
+		req := &Request{ID: id, Params: params}
+		if err := json.Unmarshal(method, &req.Method); err != nil {
+			return nil, err
+		}
+		return req, nil
 	}
-	// we have to check if msg.Error is nil to avoid a typed error
-	if msg.Error != nil {
-		resp.Error = msg.Error
+	if params != nil || (result == nil) == (failure == nil) || (result != nil && !id.IsValid()) {
+		return nil, ErrInvalidRequest
 	}
-	return resp, nil
+	if failure == nil {
+		return &Response{ID: id, Result: result}, nil
+	}
+	// Protocol errors may omit an ID when the peer could not identify the request.
+	obj, err := internaljson.Object(failure)
+	if err != nil {
+		return nil, fmt.Errorf("%w: error object: %w", ErrInvalidRequest, err)
+	}
+	var code *int64
+	var message *string
+	if json.Unmarshal(obj["code"], &code) != nil || code == nil || json.Unmarshal(obj["message"], &message) != nil || message == nil {
+		return nil, fmt.Errorf("%w: error requires an integer code and a string message", ErrInvalidRequest)
+	}
+	return &Response{ID: id, Error: &WireError{Code: *code, Message: *message, Data: obj["data"]}}, nil
 }
 
 func marshalToRaw(obj any) (json.RawMessage, error) {

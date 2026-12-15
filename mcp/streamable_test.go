@@ -4771,8 +4771,8 @@ func TestSummarizeStreamableHTTPRequest(t *testing.T) {
 			wantRequestID: "request-1",
 		},
 		{
-			name:               "null ID is a notification",
-			body:               `{"jsonrpc":"2.0","id":null,"method":"notifications/initialized"}`,
+			name:               "omitted ID is a notification",
+			body:               `{"jsonrpc":"2.0","method":"notifications/initialized"}`,
 			wantMethod:         "notifications/initialized",
 			wantIsNotification: true,
 		},

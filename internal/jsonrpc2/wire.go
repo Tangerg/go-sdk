@@ -6,6 +6,7 @@ package jsonrpc2
 
 import (
 	"encoding/json"
+	"errors"
 )
 
 // This file contains the go forms of the wire specification.
@@ -36,17 +37,15 @@ var (
 	// this condition.
 	ErrConnClosing = NewError(-32004, "connection is closing")
 
-	// The following errors have special semantics for MCP transports
-
-	// ErrRejected may be wrapped to return errors from calls to Writer.Write
-	// that signal that the request was rejected by the transport layer as
-	// invalid.
-	//
-	// Such failures do not indicate that the connection is broken, but rather
-	// should be returned to the caller to indicate that the specific request is
-	// invalid in the current context.
-	ErrRejected = NewError(-32005, "rejected by transport")
+	// Only local transports can establish that no bytes were written.
+	ErrRejected = errors.New("rejected by transport")
 )
+
+// MessageError limits a write failure to one message. Delivery may be unknown.
+type MessageError struct{ Err error }
+
+func (e *MessageError) Error() string { return e.Err.Error() }
+func (e *MessageError) Unwrap() error { return e.Err }
 
 const wireVersion = "2.0"
 
@@ -55,7 +54,7 @@ const wireVersion = "2.0"
 type wireCombined struct {
 	VersionTag string          `json:"jsonrpc"`
 	ID         any             `json:"id,omitempty"`
-	Method     string          `json:"method,omitempty"`
+	Method     *string         `json:"method,omitempty"`
 	Params     json.RawMessage `json:"params,omitempty"`
 	Result     json.RawMessage `json:"result,omitempty"`
 	Error      *WireError      `json:"error,omitempty"`

@@ -103,7 +103,7 @@ func newResponse(id any, result any, rerr error) jsonrpc2.Message {
 	return msg
 }
 
-// go-sdk#976: empty method must decode as a request (encode omits empty method).
+// go-sdk#976: empty method must decode as a request.
 func TestDecodeEmptyMethodRequest(t *testing.T) {
 	encoded := []byte(`{"jsonrpc":"2.0","id":5,"method":"","params":{}}`)
 	msg, err := jsonrpc2.DecodeMessage(encoded)
@@ -136,15 +136,28 @@ func TestDecodeResponseUnchanged(t *testing.T) {
 	}
 }
 
-// Messages with an id but no "method" key are responses, not malformed requests.
-func TestDecodeIDOnlyMessageIsResponse(t *testing.T) {
-	encoded := []byte(`{"jsonrpc":"2.0","id":5}`)
-	msg, err := jsonrpc2.DecodeMessage(encoded)
-	if err != nil {
-		t.Fatal(err)
+func TestRejectAmbiguousMessages(t *testing.T) {
+	for _, fields := range []string{
+		`"id":null,"method":"ping"`, `"id":5`, `"id":1,"result":null,"error":null`, `"id":1,"error":null`, `"id":1,"error":{}`,
+		`"id":1,"error":{"code":null,"message":"x"}`, `"id":1,"error":{"code":1,"message":null}`,
+		`"id":1,"error":{"code":1,"code":2,"message":"x"}`, `"id":1,"result":{},"method":"m"`,
+		`"id":1,"id":2,"result":{}`, `"method":null`, `"method":"m","params":1`,
+		`"id":1.2,"result":{}`, `"id":9223372036854775808,"result":{}`, `"id":1,"result":{}}{}`,
+	} {
+		if _, err := jsonrpc2.DecodeMessage([]byte(`{"jsonrpc":"2.0",` + fields + `}`)); err == nil {
+			t.Errorf("accepted %s", fields)
+		}
 	}
-	if _, ok := msg.(*jsonrpc2.Response); !ok {
-		t.Fatalf("message type = %T, want *jsonrpc2.Response", msg)
+	for _, wire := range []string{`{"jsonrpc":"2.0","id":5,"result":null}`, `{"jsonrpc":"2.0","id":5,"error":{"code":0,"message":""}}`, `{"jsonrpc":"2.0","method":""}`} {
+		msg, err := jsonrpc2.DecodeMessage([]byte(wire))
+		if err != nil {
+			t.Fatal(err)
+		}
+		encoded, err := jsonrpc2.EncodeMessage(msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkJSON(t, encoded, []byte(wire))
 	}
 }
 

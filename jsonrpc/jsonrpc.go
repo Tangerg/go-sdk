@@ -43,7 +43,8 @@ func EncodeMessage(msg Message) ([]byte, error) {
 }
 
 // DecodeMessage deserializes JSON-RPC wire format data into a Message.
-// It returns either a Request or Response based on the message content.
+// It rejects duplicate or unknown envelope fields, ambiguous message types,
+// and malformed error objects. An explicit null result is a success value.
 func DecodeMessage(data []byte) (Message, error) {
 	return jsonrpc2.DecodeMessage(data)
 }

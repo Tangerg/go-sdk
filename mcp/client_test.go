@@ -1904,3 +1904,21 @@ func TestCallToolPreservesSharedParams(t *testing.T) {
 		})
 	}
 }
+
+func TestPaginateCursorCycle(t *testing.T) {
+	pages := 0
+	list := func(context.Context, *ListTestParams) (*ListTestResult, error) {
+		pages++
+		if pages > 3 {
+			t.Fatal("followed a repeated cursor")
+		}
+		return &ListTestResult{NextCursor: []string{"a", "b", "a"}[pages-1]}, nil
+	}
+	for item, err := range paginate(t.Context(), &ListTestParams{}, list, func(r *ListTestResult) []*Item { return r.Items }) {
+		if item != nil || err == nil || pages != 3 {
+			t.Fatalf("page %d: %v, %v", pages, item, err)
+		}
+		return
+	}
+	t.Fatal("cursor cycle ended without an error")
+}

@@ -2048,12 +2048,6 @@ func (c *streamableServerConn) Read(ctx context.Context) (jsonrpc.Message, error
 
 // Write implements the [Connection] interface.
 func (c *streamableServerConn) Write(ctx context.Context, msg jsonrpc.Message) error {
-	// Throughout this function, note that any error that wraps ErrRejected
-	// indicates a does not cause the connection to break.
-	//
-	// Most errors don't break the connection: unlike a true bidirectional
-	// stream, a failure to deliver to a stream is not an indication that the
-	// logical session is broken.
 	data, err := jsonrpc2.EncodeMessage(msg)
 	if err != nil {
 		return err
@@ -2172,7 +2166,7 @@ func (c *streamableServerConn) Write(ctx context.Context, msg jsonrpc.Message) e
 	}
 
 	if !delivered {
-		return fmt.Errorf("%w: undelivered message: %v", jsonrpc2.ErrRejected, errors.Join(errs...))
+		return &jsonrpc2.MessageError{Err: fmt.Errorf("undelivered message: %w", errors.Join(errs...))}
 	}
 	return nil
 }
@@ -2563,7 +2557,7 @@ func (c *streamableClientConn) Write(ctx context.Context, msg jsonrpc.Message) e
 		return fmt.Errorf("%s: %v", requestSummary, err)
 	}
 
-	doRequest := func() (*http.Request, *http.Response, error) {
+	doRequest := func(first bool) (*http.Request, *http.Response, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url, bytes.NewReader(data))
 		if err != nil {
 			return nil, nil, err
@@ -2572,25 +2566,23 @@ func (c *streamableClientConn) Write(ctx context.Context, msg jsonrpc.Message) e
 		req.Header.Set("Accept", "application/json, text/event-stream")
 
 		if err := c.setMCPHeaders(req, msg); err != nil {
-			// Failure to set headers means that the request was not sent.
-			// Wrap with ErrRejected so the jsonrpc2 connection doesn't set writeErr
-			// and permanently break the connection.
-			return nil, nil, fmt.Errorf("%s: %w: %w", requestSummary, jsonrpc2.ErrRejected, err)
+			if first {
+				return nil, nil, fmt.Errorf("%s: %w: %w", requestSummary, jsonrpc2.ErrRejected, err)
+			}
+			return nil, nil, &jsonrpc2.MessageError{Err: fmt.Errorf("%s: %w", requestSummary, err)}
 		}
 		// Keep this after the setMCPHeaders call to ensure that the
 		// protocol version header is set.
 		setStandardHeaders(ctx, req.Header, msg)
 		resp, err := c.client.Do(req)
 		if err != nil {
-			// Any error from client.Do means the request didn't reach the server.
-			// Wrap with ErrRejected so the jsonrpc2 connection doesn't set writeErr
-			// and permanently break the connection.
-			err = fmt.Errorf("%s: %w: %w", requestSummary, jsonrpc2.ErrRejected, err)
+			// A peer can process the entire POST before the response is lost.
+			err = &jsonrpc2.MessageError{Err: fmt.Errorf("%s: %w", requestSummary, err)}
 		}
 		return req, resp, err
 	}
 
-	req, resp, err := doRequest()
+	req, resp, err := doRequest(true)
 	if err != nil {
 		return err
 	}
@@ -2613,37 +2605,23 @@ func (c *streamableClientConn) Write(ctx context.Context, msg jsonrpc.Message) e
 			if errors.Is(ctxErr, context.Canceled) || errors.Is(ctxErr, context.DeadlineExceeded) {
 				c.failConnection(fmt.Errorf("%s: authorization cancelled: %w", requestSummary, err))
 			}
-			// Wrap with ErrRejected so the jsonrpc2 connection doesn't set writeErr
-			// and permanently break the connection.
-			// Wrap the authorization error as well for client inspection.
-			return fmt.Errorf("%s: %w: %w", requestSummary, jsonrpc2.ErrRejected, err)
+			return &jsonrpc2.MessageError{Err: &HTTPError{StatusCode: resp.StatusCode, Err: fmt.Errorf("%s: %w", requestSummary, err)}}
 		}
 		// Retry the request after successful authorization.
-		_, resp, err = doRequest()
+		_, resp, err = doRequest(false)
 		if err != nil {
 			return err
 		}
 	}
 
 	if err := c.checkResponse(ctx, requestSummary, resp); err != nil {
-		if (requestMethod == methodDiscover || requestMethod == methodSubscriptionsListen) && !errors.Is(err, jsonrpc2.ErrRejected) {
-			// Wrap the discover or subscriptions/listen failure with ErrRejected so
-			// the jsonrpc2 layer doesn't set writeErr, which would break the connection
-			// (preventing the legacy initialize fallback from succeeding, or breaking
-			// subsequent RPCs if subscriptions/listen fails). This covers the case
-			// where a server rejects these requests with a non-JSON-RPC body (e.g.
-			// plain text 404 or 400), which checkResponse cannot classify as a
-			// per-call rejection on its own.
-			err = fmt.Errorf("%w: %w", err, jsonrpc2.ErrRejected)
-		} else if !errors.Is(err, jsonrpc2.ErrRejected) && c.canFailIndependently(msg) {
-			// An independent request failure applies only to that request. Wrap it with
-			// ErrRejected so jsonrpc2 does not treat the connection as broken.
-			err = fmt.Errorf("%w: %w", err, jsonrpc2.ErrRejected)
-		} else if !errors.Is(err, jsonrpc2.ErrRejected) {
-			// Only fail the connection for non-transient errors.
-			// Transient errors (wrapped with ErrRejected) should not break the connection.
-			c.failConnection(err)
+		if _, local := errors.AsType[*jsonrpc2.MessageError](err); local {
+			return err
 		}
+		if requestMethod == methodDiscover || requestMethod == methodSubscriptionsListen || c.canFailIndependently(msg) {
+			return &jsonrpc2.MessageError{Err: err}
+		}
+		c.failConnection(err)
 		return err
 	}
 
@@ -2706,11 +2684,8 @@ func (c *streamableClientConn) Write(ctx context.Context, msg jsonrpc.Message) e
 }
 
 func (c *streamableClientConn) setMCPHeaders(req *http.Request, msg jsonrpc.Message) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	if c.oauthHandler != nil {
-		ts, err := c.oauthHandler.TokenSource(c.ctx)
+		ts, err := c.oauthHandler.TokenSource(req.Context())
 		if err != nil {
 			return err
 		}
@@ -2735,6 +2710,8 @@ func (c *streamableClientConn) setMCPHeaders(req *http.Request, msg jsonrpc.Mess
 			}
 		}
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if pv := protocolVersionFromMessage(msg); pv != "" {
 		req.Header.Set(protocolVersionHeader, pv)
 	} else if c.initializedResult != nil {
@@ -2860,18 +2837,19 @@ func (c *streamableClientConn) checkResponse(ctx context.Context, requestSummary
 			resp.Body.Close()
 		}
 	}()
-	// Transient server errors (502, 503, 504, 429) should not break the connection.
-	// Wrap them with ErrRejected so the jsonrpc2 layer doesn't set writeErr.
-	if isTransientHTTPStatus(resp.StatusCode) {
-		return fmt.Errorf("%w: %s: %v", jsonrpc2.ErrRejected, requestSummary, http.StatusText(resp.StatusCode))
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return nil
 	}
-	// Always try to decode the body and surface the underlying JSON-RPC error,
-	// wrapping it with ErrRejected to prevent the connection from closing.
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(resp.Body)
-		msg, _ := jsonrpc.DecodeMessage(body)
+	status := &HTTPError{StatusCode: resp.StatusCode, Err: fmt.Errorf("%s: %s", requestSummary, http.StatusText(resp.StatusCode))}
+	if isTransientHTTPStatus(resp.StatusCode) {
+		return &jsonrpc2.MessageError{Err: status}
+	}
+	if body, readErr := io.ReadAll(resp.Body); readErr != nil {
+		status.Err = fmt.Errorf("%w: %w", status.Err, readErr)
+	} else if msg, _ := jsonrpc.DecodeMessage(body); msg != nil {
 		if response, ok := msg.(*jsonrpc.Response); ok && response.Error != nil {
-			return fmt.Errorf("%s: %w: %w: %v", requestSummary, response.Error, jsonrpc2.ErrRejected, http.StatusText(resp.StatusCode))
+			status.Err = fmt.Errorf("%s: %w: %s", requestSummary, response.Error, http.StatusText(resp.StatusCode))
+			return &jsonrpc2.MessageError{Err: status}
 		}
 	}
 	// §2.5.3: "The server MAY terminate the session at any time, after
@@ -2881,13 +2859,20 @@ func (c *streamableClientConn) checkResponse(ctx context.Context, requestSummary
 	if sessionID := c.SessionID(); resp.StatusCode == http.StatusNotFound && sessionID != "" {
 		// Return an ErrSessionMissing to avoid sending a redundant DELETE when the
 		// session is already gone.
-		return fmt.Errorf("%s: failed to connect (session ID: %v): %w", requestSummary, sessionID, ErrSessionMissing)
+		status.Err = fmt.Errorf("%s: failed to connect (session ID: %v): %w", requestSummary, sessionID, ErrSessionMissing)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("%s: %v", requestSummary, http.StatusText(resp.StatusCode))
-	}
-	return nil
+	return status
 }
+
+// HTTPError reports a non-success HTTP status and the associated transport,
+// authorization or JSON-RPC error.
+type HTTPError struct {
+	StatusCode int
+	Err        error
+}
+
+func (e *HTTPError) Error() string { return e.Err.Error() }
+func (e *HTTPError) Unwrap() error { return e.Err }
 
 // processStream reads from a single response body, sending events to the
 // incoming channel. It returns the ID of the last processed event, the
