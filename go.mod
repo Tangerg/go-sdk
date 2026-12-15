@@ -3,6 +3,7 @@ module github.com/Tangerg/go-sdk
 go 1.26.0
 
 require (
+	github.com/Tangerg/sse v0.4.0
 	github.com/golang-jwt/jwt/v5 v5.3.1
 	github.com/google/go-cmp v0.7.0
 	github.com/google/jsonschema-go v0.4.3

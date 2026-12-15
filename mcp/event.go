@@ -8,7 +8,6 @@
 package mcp
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -16,10 +15,13 @@ import (
 	"io"
 	"iter"
 	"maps"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/Tangerg/sse"
 )
 
 // If true, MemoryEventStore will do frequent validation to check invariants, slowing it down.
@@ -69,121 +71,14 @@ func writeEvent(w http.ResponseWriter, evt Event) (int, error) {
 // reading a single server-sent event before the input is rejected.
 const DefaultMaxEventSize = 16 << 20 // 16 MiB
 
-// scanEventsLimited iterates SSE events in the given reader, buffering at most
-// maxEventSize bytes per event. When maxEventSize > 0, an event is reported as
-// [errMalformedEvent] once its size exceeds it; a non-positive maxEventSize
-// disables the cap.
-//
-// The iterated error is terminal: if encountered, the stream is corrupt or
-// broken and should no longer be used.
-//
-// TODO(rfindley): consider a different API here that makes failure modes more
-// apparent.
-func scanEventsLimited(r io.Reader, maxEventSize int) iter.Seq2[Event, error] {
-	reader := bufio.NewReader(r)
-
-	// TODO: investigate proper behavior when events are out of order, or have
-	// non-standard names.
-	var (
-		eventKey = []byte("event")
-		idKey    = []byte("id")
-		dataKey  = []byte("data")
-		retryKey = []byte("retry")
-	)
-
-	return func(yield func(Event, error) bool) {
-		// iterate event from the wire.
-		// https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events#examples
-		//
-		//  - `key: value` line records.
-		//  - Consecutive `data: ...` fields are joined with newlines.
-		//  - Unrecognized fields are ignored. Since we only care about 'event', 'id', and
-		//   'data', these are the only three we consider.
-		//  - Lines starting with ":" are ignored.
-		//  - A line without a ":" is a field name with an empty value, so an
-		//   unknown such line is ignored and a bare `data` line adds an empty
-		//   data line.
-		//  - Records are terminated with two consecutive newlines.
-		var (
-			evt        Event
-			dataBuf    *bytes.Buffer // if non-nil, preceding field was also data
-			eventBytes int           // bytes read for the current, in-progress event
-		)
-		yieldEvent := func() bool {
-			if dataBuf != nil {
-				evt.Data = dataBuf.Bytes()
-				dataBuf = nil
-			}
-			if evt.Empty() {
-				return true
-			}
-			if !yield(evt, nil) {
-				return false
-			}
-			evt = Event{}
-			return true
-		}
-		for {
-			budget := -1
-			if maxEventSize > 0 {
-				budget = maxEventSize - eventBytes
-			}
-			line, err := readEventLine(reader, budget)
-			if errors.Is(err, errEventTooLarge) {
-				yield(Event{}, fmt.Errorf("%w: SSE event exceeded %d bytes without terminating", errMalformedEvent, maxEventSize))
-				return
-			}
-			if err != nil && !errors.Is(err, io.EOF) {
-				yield(Event{}, fmt.Errorf("error reading event: %v", err))
-				return
-			}
-			eventBytes += len(line)
-			line = bytes.TrimRight(line, "\r\n")
-			isEOF := errors.Is(err, io.EOF)
-
-			if len(line) == 0 {
-				if !yieldEvent() {
-					return
-				}
-				eventBytes = 0 // reset the budget between events
-				if isEOF {
-					return
-				}
-				continue
-			}
-			// A line with no colon is a field name with an empty value, per the SSE
-			// parsing rules:
-			// https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation
-			before, after := line, []byte(nil)
-			if b, a, found := bytes.Cut(line, []byte{':'}); found {
-				before, after = b, a
-			}
-			// A field value is everything after the colon, with at most one
-			// leading U+0020 removed; any other whitespace is part of the value.
-			value := bytes.TrimPrefix(after, []byte{' '})
-			switch {
-			case bytes.Equal(before, eventKey):
-				evt.Name = string(value)
-			case bytes.Equal(before, idKey):
-				evt.ID = string(value)
-			case bytes.Equal(before, retryKey):
-				evt.Retry = string(value)
-			case bytes.Equal(before, dataKey):
-				data := value
-				if dataBuf == nil {
-					dataBuf = new(bytes.Buffer)
-				} else {
-					dataBuf.WriteByte('\n')
-				}
-				dataBuf.Write(data)
-			}
-
-			if isEOF {
-				yieldEvent()
-				return
-			}
-		}
-	}
+func newEventReader(body io.Reader, maxEventSize int) *sse.Reader {
+	reader := sse.NewReader(body)
+	// The transport caps a whole event, even if it consists entirely of
+	// comments. A single JSON-RPC message may occupy one large data line.
+	reader.MaxLineBytes = math.MaxInt
+	reader.MaxBlockBytes = maxEventSize
+	reader.MaxEventBytes = maxEventSize
+	return reader
 }
 
 // An EventStore tracks data for SSE streams.
@@ -343,36 +238,6 @@ func (s *MemoryEventStore) Append(_ context.Context, sessionID, streamID string,
 // ErrEventsPurged is the error that [EventStore.After] should return if the event just after the
 // index is no longer available.
 var ErrEventsPurged = errors.New("data purged")
-
-// errMalformedEvent is returned when an SSE event cannot be parsed due to format violations.
-// This is a hard error indicating corrupted data or protocol violations, as opposed to
-// transient I/O errors which may be retryable.
-var errMalformedEvent = errors.New("malformed event")
-
-// errEventTooLarge is returned by [readEventLine] when a single line would
-// exceed the remaining per-event byte budget.
-var errEventTooLarge = errors.New("SSE event exceeded maximum size")
-
-// readEventLine reads a single '\n'-terminated line from r. When budget >= 0 it
-// reads at most budget bytes, returning [errEventTooLarge] once that budget is
-// exceeded before a newline arrives.
-func readEventLine(r *bufio.Reader, budget int) ([]byte, error) {
-	if budget < 0 {
-		return r.ReadBytes('\n')
-	}
-	var line []byte
-	for {
-		frag, err := r.ReadSlice('\n')
-		if len(line)+len(frag) > budget {
-			return nil, errEventTooLarge
-		}
-		line = append(line, frag...)
-		if errors.Is(err, bufio.ErrBufferFull) {
-			continue // looking for delim
-		}
-		return line, err
-	}
-}
 
 // After implements [EventStore.After].
 func (s *MemoryEventStore) After(_ context.Context, sessionID, streamID string, index int) iter.Seq2[[]byte, error] {

@@ -331,11 +331,34 @@ func (e *peerCancelledError) Error() string {
 
 func (e *peerCancelledError) Unwrap() error { return context.Canceled }
 
+type unsentRequest struct{ cause error }
+
+func (e *unsentRequest) Error() string { return e.cause.Error() }
+func (e *unsentRequest) Unwrap() error { return e.cause }
+
+// RequestNotSent reports whether the transport refused the request before
+// writing any of it. Pass the error returned directly by the session method.
+// Wrapped, joined or retried failures may describe another request.
+func RequestNotSent(err error) bool {
+	_, ok := err.(*unsentRequest)
+	return ok
+}
+
 // call executes and awaits a jsonrpc2 call on the given connection,
 // translating errors into the mcp domain.
 func call(ctx context.Context, conn *jsonrpc2.Connection, method string, params Params, result Result) error {
 	// The "%w"s in this function expose jsonrpc.Error as part of the API.
 	call := conn.Call(ctx, method, params)
+	if rejected := call.Rejection(); rejected != nil {
+		// Cancelling a refused request would repeat the same authorization work.
+		if cause := ctx.Err(); cause != nil {
+			if !errors.Is(rejected, cause) {
+				rejected = errors.Join(cause, rejected)
+			}
+			return fmt.Errorf("calling %q: %w", method, rejected)
+		}
+		return &unsentRequest{cause: fmt.Errorf("calling %q: %w", method, rejected)}
+	}
 	err := call.Await(ctx, result)
 	switch {
 	case err == nil:
@@ -345,14 +368,6 @@ func call(ctx context.Context, conn *jsonrpc2.Connection, method string, params 
 		// only for requests believed to still be in progress.
 		return nil
 	case ctx.Err() != nil:
-		// A rejected write never reached the peer. Sending a cancellation
-		// would repeat the same authorization work on a detached context.
-		if rejected := call.Rejection(); rejected != nil {
-			if !errors.Is(rejected, ctx.Err()) {
-				rejected = errors.Join(ctx.Err(), rejected)
-			}
-			return fmt.Errorf("calling %q: %w", method, rejected)
-		}
 		// The notifications/cancelled message is best-effort. Retire the call
 		// immediately (so an unresponsive peer cannot delay the eager
 		// retirement that cancelCall's docstring promises) and send the

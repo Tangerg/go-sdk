@@ -35,6 +35,7 @@ import (
 	"github.com/Tangerg/go-sdk/auth"
 	"github.com/Tangerg/go-sdk/internal/jsonrpc2"
 	"github.com/Tangerg/go-sdk/jsonrpc"
+	"github.com/Tangerg/sse"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/google/jsonschema-go/jsonschema"
@@ -1553,11 +1554,11 @@ func (s streamableRequest) do(ctx context.Context, serverURL, sessionID string, 
 	var respBody []byte
 	if contentType == "text/event-stream" {
 		r := readerInto{resp.Body, new(bytes.Buffer)}
-		for evt, err := range scanEventsLimited(r, DefaultMaxEventSize) {
+		for evt, err := range newEventReader(r, DefaultMaxEventSize).Messages() {
 			if err != nil {
 				return newSessionID, resp.StatusCode, nil, fmt.Errorf("reading events: %v", err)
 			}
-			if evt.Name == "" || evt.Name == "message" { // ordinary message
+			if evt.Event == "message" { // ordinary message
 				// TODO(rfindley): do we need to check evt.name?
 				// Does the MCP spec say anything about this?
 				msg, err := jsonrpc2.DecodeMessage(evt.Data)
@@ -3030,7 +3031,7 @@ func mustNotPanic(t *testing.T, h http.Handler) http.Handler {
 //
 // This test addresses issue #636: the client should skip non-"message" events
 // according to the SSE specification. It tests the fix in processStream where
-// events with evt.Name != "" && evt.Name != "message" are skipped.
+// events with evt.Event != "" && evt.Event != "message" are skipped.
 func TestPingEventFiltering(t *testing.T) {
 	// This test verifies the low-level processStream filtering.
 	// We create a mock response with ping and message events.
@@ -3072,7 +3073,7 @@ data: keepalive
 	}
 
 	// Process the stream
-	go conn.processStream(ctx, "test", resp, testReq)
+	go conn.processStream(ctx, "test", newEventReader(resp.Body, conn.maxEventSize), testReq)
 
 	// Collect messages with timeout
 	var messages []jsonrpc.Message
@@ -3141,7 +3142,9 @@ data: {"jsonrpc":"2.0","id":1,"result":{}}
 		logger:   ensureLogger(nil),
 	}
 
-	lastID, _, clientClosed := conn.processStream(ctx, "test", resp, nil)
+	reader := newEventReader(resp.Body, conn.maxEventSize)
+	clientClosed := conn.processStream(ctx, "test", reader, nil)
+	lastID := reader.LastEventID()
 
 	if clientClosed {
 		t.Fatalf("processStream was unexpectedly closed by client")
@@ -3211,7 +3214,7 @@ func TestProcessStreamMaxEventSize(t *testing.T) {
 				logger:       ensureLogger(nil),
 				maxEventSize: tt.maxEventSize,
 			}
-			conn.processStream(ctx, "test", resp, nil)
+			conn.processStream(ctx, "test", newEventReader(resp.Body, conn.maxEventSize), nil)
 
 			err := conn.failure()
 			if tt.wantFail && err == nil {
@@ -3273,10 +3276,10 @@ data: {"jsonrpc":"2.0","method":"test2","params":{}}
 `
 
 	reader := strings.NewReader(sseData)
-	var events []Event
+	var events []sse.ReceivedMessage
 
 	// Scan all events
-	for evt, err := range scanEventsLimited(reader, DefaultMaxEventSize) {
+	for evt, err := range newEventReader(reader, DefaultMaxEventSize).Messages() {
 		if err != nil {
 			if err != io.EOF {
 				t.Fatalf("scanEvents error: %v", err)
@@ -3294,14 +3297,14 @@ data: {"jsonrpc":"2.0","method":"test2","params":{}}
 	// Verify event types
 	expectedNames := []string{"ping", "message", "ping", "message"}
 	for i, evt := range events {
-		if evt.Name != expectedNames[i] {
-			t.Errorf("event %d: got name %q, want %q", i, evt.Name, expectedNames[i])
+		if evt.Event != expectedNames[i] {
+			t.Errorf("event %d: got name %q, want %q", i, evt.Event, expectedNames[i])
 		}
 	}
 
 	// Verify that we can decode the message events but would fail on ping events
 	for i, evt := range events {
-		switch evt.Name {
+		switch evt.Event {
 		case "message":
 			_, err := jsonrpc.DecodeMessage(evt.Data)
 			if err != nil {

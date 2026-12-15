@@ -2100,7 +2100,7 @@ func TestStreamableClientHandlerErrorPropagation(t *testing.T) {
 		}, {
 			name: "transient status after dispatch", callStatus: http.StatusServiceUnavailable, wantSessionAlive: true,
 		}, {
-			// SEP-2575 §"Missing Required Capabilities": server returns
+			// SEP-2575 `"Missing Required Capabilities": server returns
 			// -32021 at HTTP 400. Session must survive.
 			name:             "400 with JSON-RPC error body (default)",
 			callStatus:       http.StatusBadRequest,
@@ -2383,7 +2383,7 @@ func TestStreamableClientConnect_ColonlessSSELine(t *testing.T) {
 // StreamableClientTransport in a LoggingTransport (documented as a decorator
 // for any Transport) does not change the session's behavior:
 // once initialize completes, the client must still send the negotiated
-// Mcp-Protocol-Version header on every subsequent request (2025-06-18 §
+// Mcp-Protocol-Version header on every subsequent request (2025-06-18 `
 // Protocol Version Header: "the client MUST include the MCP-Protocol-Version
 // header on all subsequent requests") and still open the standalone SSE GET
 // stream, exactly as it does when the transport is not wrapped.
@@ -2604,6 +2604,154 @@ func TestRejectedDiscoveryDoesNotSendAnotherRequest(t *testing.T) {
 			}
 			if got := requests.Load(); got != 1 {
 				t.Errorf("authorized %d requests for a rejected discovery, want 1", got)
+			}
+		})
+	}
+}
+
+func TestStreamableToolRequestNotSent(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var msg struct {
+			ID     json.RawMessage
+			Method string
+		}
+		if err := json.NewDecoder(r.Body).Decode(&msg); err != nil {
+			t.Error(err)
+			return
+		}
+		switch msg.Method {
+		case "initialize":
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"test","version":"1"}}}`, msg.ID)
+		case "tools/call":
+			calls.Add(1)
+			w.WriteHeader(http.StatusUnauthorized)
+		default:
+			w.WriteHeader(http.StatusAccepted)
+		}
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	blocked := errors.New("credentials unavailable")
+	var refuse atomic.Bool
+	oauth := &requestOAuth{inspect: func(context.Context) error {
+		if refuse.Load() {
+			return blocked
+		}
+		return nil
+	}}
+	oauth.authorizeErr = fmt.Errorf("refresh: %w", jsonrpc.ErrRejected)
+	transport := &StreamableClientTransport{Endpoint: server.URL, DisableStandaloneSSE: true, OAuthHandler: oauth}
+	session, err := NewClient(testImpl, nil).Connect(ctx, transport, &ClientSessionOptions{ProtocolVersion: "2025-11-25"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	refuse.Store(true)
+	_, err = session.CallTool(ctx, &CallToolParams{Name: "run"})
+	if !RequestNotSent(err) || !errors.Is(err, blocked) || calls.Load() != 0 {
+		t.Fatalf("local rejection: %v, received %d", err, calls.Load())
+	}
+	if RequestNotSent(errors.Join(err, io.EOF)) {
+		t.Fatal("claimed a joined error for the request")
+	}
+	refuse.Store(false)
+	_, err = session.CallTool(ctx, &CallToolParams{Name: "run"})
+	if RequestNotSent(err) || !errors.Is(err, oauth.authorizeErr) || calls.Load() != 1 {
+		t.Fatalf("challenge: %v, received %d", err, calls.Load())
+	}
+}
+
+func TestStreamableResumptionCursor(t *testing.T) {
+	for _, test := range []struct{ name, block, want string }{
+		{"heartbeat", "data:\n\n", "first"},
+		{"reset", "id:\n\n", ""},
+		{"bare reset", "id\n\n", ""},
+		{"reset with data", "id:\ndata:\n\n", ""},
+		{"NUL", "id: bad\x00id\n\n", "first"},
+		{"CR only", "id: second\r\r", "second"},
+		{"incomplete", "id: partial\ndata: {}\n", "first"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var gets atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				if r.Method == http.MethodPost {
+					fmt.Fprint(w, "id: first\nretry: 1\n\n"+test.block)
+					return
+				}
+				if id := r.Header.Get("Last-Event-ID"); id != test.want {
+					t.Errorf("Last-Event-ID=%q, want %q", id, test.want)
+				}
+				if gets.Add(1) == 1 {
+					fmt.Fprint(w, ": heartbeat\n\n")
+					return
+				}
+				fmt.Fprint(w, "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n")
+			}))
+			defer server.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			transport := &StreamableClientTransport{Endpoint: server.URL, DisableStandaloneSSE: true, MaxRetries: 2}
+			conn, err := transport.Connect(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if err := conn.Write(ctx, &jsonrpc.Request{ID: jsonrpc2.Int64ID(1), Method: "ping"}); err != nil {
+				t.Fatal(err)
+			}
+			msg, err := conn.Read(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp := msg.(*jsonrpc.Response)
+			if test.want == "" {
+				if gets.Load() != 0 || resp.Error == nil {
+					t.Fatalf("resumed cleared cursor: GETs=%d, error=%v", gets.Load(), resp.Error)
+				}
+			} else if gets.Load() != 2 || resp.Error != nil {
+				t.Fatalf("lost resume cursor: GETs=%d, error=%v", gets.Load(), resp.Error)
+			}
+		})
+	}
+}
+
+func TestStreamableClosesCompletedResponse(t *testing.T) {
+	for _, data := range []string{`{"jsonrpc":"2.0","id":1,"result":{}}`, "invalid"} {
+		t.Run(data, func(t *testing.T) {
+			closed := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprintf(w, "data: %s\n\n", data)
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+				close(closed)
+			}))
+			defer server.Close()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			transport := &StreamableClientTransport{Endpoint: server.URL, DisableStandaloneSSE: true}
+			conn, err := transport.Connect(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if err := conn.Write(ctx, &jsonrpc.Request{ID: jsonrpc2.Int64ID(1), Method: "ping"}); err != nil {
+				t.Fatal(err)
+			}
+			deadline, stop := context.WithTimeout(ctx, 5*time.Second)
+			defer stop()
+			_, err = conn.Read(deadline)
+			if (err != nil) != (data == "invalid") {
+				t.Fatalf("read: %v", err)
+			}
+			select {
+			case <-closed:
+			case <-deadline.Done():
+				t.Fatal("finished call still reading response body")
 			}
 		})
 	}

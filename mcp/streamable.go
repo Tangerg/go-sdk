@@ -37,6 +37,7 @@ import (
 	"github.com/Tangerg/go-sdk/internal/util"
 	"github.com/Tangerg/go-sdk/internal/xcontext"
 	"github.com/Tangerg/go-sdk/jsonrpc"
+	"github.com/Tangerg/sse"
 	"golang.org/x/oauth2"
 )
 
@@ -2402,7 +2403,7 @@ func (c *streamableClientConn) clientSessionUpdated(state clientSessionState) {
 }
 
 func (c *streamableClientConn) connectStandaloneSSE() {
-	resp, err := c.connectSSE(c.ctx, "", 0, true)
+	resp, err := c.connectSSE(c.ctx, nil)
 	if err != nil {
 		// If the client didn't cancel the request, and failure breaks the logical
 		// session.
@@ -2773,20 +2774,21 @@ func (c *streamableClientConn) handleSSE(ctx context.Context, requestSummary str
 	// The retry counter is only reset when progress is made (lastEventID advances).
 	// This prevents infinite retry loops when a server repeatedly terminates
 	// connections without making progress (#679).
+	reader := newEventReader(resp.Body, c.maxEventSize)
 	var prevLastEventID string
 	retriesWithoutProgress := 0
 
 	for {
-		lastEventID, reconnectDelay, clientClosed := c.processStream(ctx, requestSummary, resp, forCall)
-
-		// If the connection was closed by the client, we're done.
-		if clientClosed {
+		done := c.processStream(ctx, requestSummary, reader, forCall)
+		// A completed call or a malformed event can leave an unbounded stream.
+		// Close immediately instead of draining the remainder for connection reuse.
+		resp.Body.Close()
+		if done {
 			return
 		}
-		// If we don't have a last event ID, we can never get the call response, so
-		// there's nothing to resume. For the standalone stream, we can reconnect,
-		// but we may just miss messages.
+		lastEventID := reader.LastEventID()
 		if lastEventID == "" && forCall != nil {
+			c.failCall(forCall, fmt.Errorf("request terminated without response"))
 			return
 		}
 
@@ -2808,7 +2810,7 @@ func (c *streamableClientConn) handleSSE(ctx context.Context, requestSummary str
 		}
 
 		// The stream was interrupted or ended by the server. Attempt to reconnect.
-		newResp, err := c.connectSSE(ctx, lastEventID, reconnectDelay, false)
+		newResp, err := c.connectSSE(ctx, reader)
 		if err != nil {
 			// If the client didn't cancel this request, any failure to execute it
 			// breaks the logical MCP session.
@@ -2824,6 +2826,7 @@ func (c *streamableClientConn) handleSSE(ctx context.Context, requestSummary str
 			c.failConnection(err)
 			return
 		}
+		reader.Reconnect(resp.Body)
 	}
 }
 
@@ -2874,59 +2877,27 @@ type HTTPError struct {
 func (e *HTTPError) Error() string { return e.Err.Error() }
 func (e *HTTPError) Unwrap() error { return e.Err }
 
-// processStream reads from a single response body, sending events to the
-// incoming channel. It returns the ID of the last processed event, the
-// reconnect delay requested by the server (if any), and a flag indicating
-// whether the connection was closed by the client. resp must be non-nil.
-func (c *streamableClientConn) processStream(ctx context.Context, requestSummary string, resp *http.Response, forCall *jsonrpc.Request) (lastEventID string, reconnectDelay time.Duration, clientClosed bool) {
-	defer func() {
-		// Drain any remaining unprocessed body. This allows the connection to be re-used after closing.
-		io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-	}()
-	for evt, err := range scanEventsLimited(resp.Body, c.maxEventSize) {
+// processStream returns true when this logical stream must stop.
+func (c *streamableClientConn) processStream(ctx context.Context, requestSummary string, reader *sse.Reader, forCall *jsonrpc.Request) bool {
+	for evt, err := range reader.Messages() {
 		if err != nil {
 			if ctx.Err() != nil {
-				return "", 0, true // don't reconnect: client cancelled
+				return true
 			}
-
-			// Malformed events are hard errors that indicate corrupted data or protocol
-			// violations, so the stream is not resumed.
-			if errors.Is(err, errMalformedEvent) {
-				c.endCall(forCall, fmt.Errorf("%s: %v", requestSummary, err))
-				return "", 0, true
+			if errors.Is(err, sse.ErrBlockTooLarge) || errors.Is(err, sse.ErrEventTooLarge) {
+				c.endCall(forCall, fmt.Errorf("%s: SSE event exceeded %d bytes: %w", requestSummary, c.maxEventSize, err))
+				return true
 			}
-
-			break
+			return false
 		}
-
-		if evt.ID != "" {
-			lastEventID = evt.ID
-		}
-
-		if evt.Retry != "" {
-			if n, err := strconv.ParseInt(evt.Retry, 10, 64); err == nil {
-				reconnectDelay = time.Duration(n) * time.Millisecond
-			}
-		}
-
-		// According to SSE specification
-		// (https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation)
-		// events with an empty data buffer are allowed.
-		// In MCP these can be priming events (SEP-1699) that carry only a Last-Event-ID for stream resumption.
-		if len(evt.Data) == 0 {
-			continue
-		}
-
-		// According to SSE spec, events with no name default to "message"
-		if evt.Name != "" && evt.Name != "message" {
+		if len(evt.Data) == 0 || evt.Event != "message" {
 			continue
 		}
 
 		msg, err := jsonrpc.DecodeMessage(evt.Data)
 		if err != nil {
 			c.endCall(forCall, fmt.Errorf("%s: failed to decode event: %v", requestSummary, err))
-			return "", 0, true
+			return true
 		}
 
 		select {
@@ -2937,57 +2908,33 @@ func (c *streamableClientConn) processStream(ctx context.Context, requestSummary
 				// TODO: we should never get a response when forReq is nil (the standalone SSE request).
 				// We should detect this case.
 				if jsonResp.ID == forCall.ID {
-					return "", 0, true
+					return true
 				}
 			}
 
 		case <-c.done:
 			// The connection was closed by the client; exit gracefully.
-			return "", 0, true
+			return true
 		}
 	}
-	// The loop finished without an error, indicating the server closed the stream.
-	//
-	// If the lastEventID is "", the stream is not retryable and we should
-	// report a synthetic error for the call.
-	//
-	// Note that this is different from the cancellation case above, since the
-	// caller is still waiting for a response that will never come.
-	if lastEventID == "" && forCall != nil {
-		c.failCall(forCall, fmt.Errorf("request terminated without response"))
-	}
-	return lastEventID, reconnectDelay, false
+	return false
 }
 
-// connectSSE handles the logic of connecting a text/event-stream connection.
-//
-// If lastEventID is set, it is the last-event ID of a stream being resumed.
-//
-// If connection fails, connectSSE retries with an exponential backoff
-// strategy. It returns a new, valid HTTP response if successful, or an error
-// if all retries are exhausted.
-//
-// reconnectDelay is the delay set by the server using the SSE retry field, or
-// 0.
-//
-// If initial is set, this is the initial attempt.
-//
-// If connectSSE exits due to context cancellation, the result is (nil, ctx.Err()).
-func (c *streamableClientConn) connectSSE(ctx context.Context, lastEventID string, reconnectDelay time.Duration, initial bool) (*http.Response, error) {
+// connectSSE opens a listener or resumes an interrupted stream. Retries use
+// backoff unless the server supplied a delay for the first reconnect.
+func (c *streamableClientConn) connectSSE(ctx context.Context, previous *sse.Reader) (*http.Response, error) {
 	var finalErr error
 	attempt := 0
-	if !initial {
-		// We've already connected successfully once, so delay subsequent
-		// reconnections. Otherwise, if the server returns 200 but terminates the
-		// connection, we'll reconnect as fast as we can, ad infinitum.
-		//
-		// TODO: we should consider also setting a limit on total attempts for one
-		// logical request.
+	var lastEventID string
+	if previous != nil {
 		attempt = 1
+		lastEventID = previous.LastEventID()
 	}
 	delay := calculateReconnectDelay(attempt)
-	if reconnectDelay > 0 {
-		delay = reconnectDelay // honor the server's requested initial delay
+	if previous != nil {
+		if retry, ok := previous.Retry(); ok {
+			delay = retry
+		}
 	}
 	for ; attempt <= c.maxRetries; attempt++ {
 		select {

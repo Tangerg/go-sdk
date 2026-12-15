@@ -20,6 +20,7 @@ import (
 	"github.com/Tangerg/go-sdk/internal/jsonrpc2"
 	"github.com/Tangerg/go-sdk/internal/util"
 	"github.com/Tangerg/go-sdk/jsonrpc"
+	"github.com/Tangerg/sse"
 )
 
 // This file implements support for SSE (HTTP with server-sent events)
@@ -466,17 +467,17 @@ func (c *SSEClientTransport) Connect(ctx context.Context) (Connection, error) {
 	}
 
 	// Reuse the scanner so events buffered after the endpoint are not lost.
-	events := scanEventsLimited(resp.Body, maxEventSize)
+	events := newEventReader(resp.Body, maxEventSize).Messages()
 	msgEndpoint, err := func() (*url.URL, error) {
-		var evt Event
+		var evt sse.ReceivedMessage
 		for evt, err = range events {
 			break
 		}
 		if err != nil {
 			return nil, err
 		}
-		if evt.Name != "endpoint" {
-			return nil, fmt.Errorf("first event is %q, want %q", evt.Name, "endpoint")
+		if evt.Event != "endpoint" {
+			return nil, fmt.Errorf("first event is %q, want %q", evt.Event, "endpoint")
 		}
 		raw := string(evt.Data)
 		return parsedURL.Parse(raw)
@@ -512,7 +513,7 @@ func (c *SSEClientTransport) Connect(ctx context.Context) (Connection, error) {
 			// event without a name. Other events, such as keep-alive pings, and
 			// events without data carry no JSON-RPC message: decoding them would
 			// fail the read and end the session.
-			if len(evt.Data) == 0 || (evt.Name != "" && evt.Name != "message") {
+			if len(evt.Data) == 0 || evt.Event != "message" {
 				continue
 			}
 			select {

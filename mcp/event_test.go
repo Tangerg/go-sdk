@@ -15,43 +15,46 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Tangerg/sse"
 )
 
 func TestScanEvents(t *testing.T) {
 	tests := []struct {
 		name    string
 		input   string
-		want    []Event
+		want    []sse.ReceivedMessage
 		wantErr string
 	}{
 		{
 			name:  "simple event",
 			input: "event: message\nid: 1\ndata: hello\n\n",
-			want: []Event{
-				{Name: "message", ID: "1", Data: []byte("hello")},
+			want: []sse.ReceivedMessage{
+				{Event: "message", ID: "1", IDSet: true, Data: []byte("hello")},
 			},
 		},
 		{
 			name:  "multiple data lines",
 			input: "data: line 1\ndata: line 2\n\n",
-			want: []Event{
-				{Data: []byte("line 1\nline 2")},
+			want: []sse.ReceivedMessage{
+				{Event: "message", Data: []byte("line 1\nline 2")},
 			},
 		},
 		{
 			name:  "multiple events",
 			input: "data: first\n\nevent: second\ndata: second\n\n",
-			want: []Event{
-				{Data: []byte("first")},
-				{Name: "second", Data: []byte("second")},
+			want: []sse.ReceivedMessage{
+				{Event: "message", Data: []byte("first")},
+				{Event: "second", Data: []byte("second")},
 			},
 		},
 		{
-			name:  "no trailing newline",
+			name:  "incomplete block at EOF",
 			input: "data: hello",
-			want: []Event{
-				{Data: []byte("hello")},
-			},
+		},
+		{
+			name:  "unterminated block with a complete line",
+			input: "data: hello\n",
 		},
 		{
 			name:  "line without a colon is an ignored field",
@@ -59,17 +62,17 @@ func TestScanEvents(t *testing.T) {
 		},
 		{
 			name:  "message with 2 data lines and another event",
-			input: "event: message\ndata: hello\ndata: hello\ndata: hello\n\nevent:keepalive",
-			want: []Event{
-				{Name: "message", Data: []byte("hello\nhello\nhello")},
-				{Name: "keepalive"},
+			input: "event: message\ndata: hello\ndata: hello\ndata: hello\n\nevent:keepalive\ndata: ping\n\n",
+			want: []sse.ReceivedMessage{
+				{Event: "message", Data: []byte("hello\nhello\nhello")},
+				{Event: "keepalive", Data: []byte("ping")},
 			},
 		},
 		{
 			name:  "event with multiple lines",
-			input: "event: message\ndata: hello\ndata: hello\ndata: hello\nid:1",
-			want: []Event{
-				{Name: "message", ID: "1", Data: []byte("hello\nhello\nhello")},
+			input: "event: message\ndata: hello\ndata: hello\ndata: hello\nid:1\n\n",
+			want: []sse.ReceivedMessage{
+				{Event: "message", ID: "1", IDSet: true, Data: []byte("hello\nhello\nhello")},
 			},
 		},
 		{
@@ -91,37 +94,30 @@ func TestScanEvents(t *testing.T) {
 				"data: hello4",
 				"data: hello4",
 				"id:4",
-				"event:message",
+				"event:message", "\n",
 			}, "\n"),
-			want: []Event{
-				{Name: "message", Data: []byte("hello0")},
-				{Name: "message", ID: "1", Data: []byte("hello1\nhello1")},
-				{Name: "message", ID: "3", Data: []byte("hello3\nhello3")},
-				{Name: "message", ID: "4", Data: []byte("hello4\nhello4")},
+			want: []sse.ReceivedMessage{
+				{Event: "message", Data: []byte("hello0")},
+				{Event: "message", ID: "1", IDSet: true, Data: []byte("hello1\nhello1")},
+				{Event: "message", ID: "3", IDSet: true, Data: []byte("hello3\nhello3")},
+				{Event: "message", ID: "4", IDSet: true, Data: []byte("hello4\nhello4")},
 			},
 		},
 		{
 			name:  "non-continuous data items in the event",
-			input: "event: foo\ndata: 123\nretry: 5\ndata: 456",
-			want: []Event{
-				{Name: "foo", Data: []byte("123\n456"), Retry: "5"},
+			input: "event: foo\ndata: 123\nretry: 5\ndata: 456\n\n",
+			want: []sse.ReceivedMessage{
+				{Event: "foo", Data: []byte("123\n456")},
 			},
 		},
 		{
-			name:  "no-data events",
-			input: "event: foo\n\nevent: bar",
-			want: []Event{
-				{Name: "foo"},
-				{Name: "bar"},
-			},
+			name:  "no-data events update state without dispatch",
+			input: "event: foo\n\nevent: bar\n\n",
 		},
 		{
 			name:  "empty data event",
-			input: "event: foo\ndata:\n\nevent: bar",
-			want: []Event{
-				{Name: "foo"},
-				{Name: "bar"},
-			},
+			input: "event: foo\ndata:\n\nevent: bar\n\n",
+			want:  []sse.ReceivedMessage{{Event: "foo"}},
 		},
 		{
 			name:  "line without a colon at EOF is an ignored field",
@@ -130,8 +126,8 @@ func TestScanEvents(t *testing.T) {
 		{
 			name:  "bare data line adds an empty data line",
 			input: "data: hello\ndata\n\n",
-			want: []Event{
-				{Data: []byte("hello\n")},
+			want: []sse.ReceivedMessage{
+				{Event: "message", Data: []byte("hello\n")},
 			},
 		},
 		{
@@ -139,22 +135,22 @@ func TestScanEvents(t *testing.T) {
 			// removed from a field value, and no trailing whitespace.
 			name:  "data values keep all but one leading space",
 			input: "data: {\"a\":\ndata:  1}\n\n",
-			want: []Event{
-				{Data: []byte("{\"a\":\n 1}")},
+			want: []sse.ReceivedMessage{
+				{Event: "message", Data: []byte("{\"a\":\n 1}")},
 			},
 		},
 		{
 			name:  "data value keeps trailing whitespace",
 			input: "data: hello  \n\n",
-			want: []Event{
-				{Data: []byte("hello  ")},
+			want: []sse.ReceivedMessage{
+				{Event: "message", Data: []byte("hello  ")},
 			},
 		},
 		{
 			name:  "field values keep all but one leading space",
 			input: "event:  message\nid: 1 \nretry:  500\ndata: x\n\n",
-			want: []Event{
-				{Name: " message", ID: "1 ", Retry: " 500", Data: []byte("x")},
+			want: []sse.ReceivedMessage{
+				{Event: " message", ID: "1 ", IDSet: true, Data: []byte("x")},
 			},
 		},
 	}
@@ -162,9 +158,9 @@ func TestScanEvents(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			r := strings.NewReader(tt.input)
-			var got []Event
+			var got []sse.ReceivedMessage
 			var err error
-			for e, err2 := range scanEventsLimited(r, DefaultMaxEventSize) {
+			for e, err2 := range newEventReader(r, DefaultMaxEventSize).Messages() {
 				if err2 != nil {
 					err = err2
 					break
@@ -191,8 +187,11 @@ func TestScanEvents(t *testing.T) {
 			}
 
 			for i := range got {
-				if g, w := got[i].Name, tt.want[i].Name; g != w {
+				if g, w := got[i].Event, tt.want[i].Event; g != w {
 					t.Errorf("event %d: name = %q, want %q", i, g, w)
+				}
+				if got[i].IDSet != tt.want[i].IDSet {
+					t.Errorf("event %d: id presence = %v, want %v", i, got[i].IDSet, tt.want[i].IDSet)
 				}
 				if g, w := got[i].ID, tt.want[i].ID; g != w {
 					t.Errorf("event %d: id = %q, want %q", i, g, w)
@@ -289,14 +288,14 @@ func TestScanEventsMaxEventSize(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			type result struct {
-				events []Event
+				events []sse.ReceivedMessage
 				err    error
 			}
 
 			done := make(chan result, 1)
 			go func() {
-				var events []Event
-				for e, err := range scanEventsLimited(tt.reader, tt.maxEventSize) {
+				var events []sse.ReceivedMessage
+				for e, err := range newEventReader(tt.reader, tt.maxEventSize).Messages() {
 					if err != nil {
 						done <- result{events, err}
 						return
@@ -314,8 +313,8 @@ func TestScanEventsMaxEventSize(t *testing.T) {
 			}
 
 			if tt.wantErr {
-				if !errors.Is(res.err, errMalformedEvent) {
-					t.Fatalf("got error %v, want errMalformedEvent", res.err)
+				if !errors.Is(res.err, sse.ErrBlockTooLarge) {
+					t.Fatalf("got error %v, want sse.ErrBlockTooLarge", res.err)
 				}
 				return
 			}

@@ -371,7 +371,7 @@ func (c *Client) Connect(ctx context.Context, t Transport, opts *ClientSessionOp
 			}
 
 			// A local rejection provides no evidence about peer capabilities.
-			if ctx.Err() != nil || errors.Is(err, jsonrpc.ErrRejected) {
+			if ctx.Err() != nil || RequestNotSent(err) {
 				_ = cs.Close()
 				return nil, err
 			}
@@ -1310,9 +1310,12 @@ func (cs *ClientSession) CallTool(ctx context.Context, params *CallToolParams) (
 	tool := cs.lookupTool(params.Name)
 	res, err := call(tool)
 	var wireErr *jsonrpc.Error
-	if cs.usesNewProtocol() && errors.As(err, &wireErr) && wireErr.Code == CodeHeaderMismatch {
+	if cs.usesNewProtocol() && !RequestNotSent(err) && errors.As(err, &wireErr) && wireErr.Code == CodeHeaderMismatch {
 		if fresh := cs.refreshTool(ctx, params.Name); fresh != nil && !sameParamHeaders(tool, fresh) {
-			return call(fresh)
+			res, err = call(fresh)
+			if err != nil {
+				return nil, fmt.Errorf("retrying tool call after header mismatch: %w", err)
+			}
 		}
 	}
 	return res, err

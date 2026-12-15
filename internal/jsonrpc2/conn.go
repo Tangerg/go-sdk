@@ -440,8 +440,8 @@ func (ac *AsyncCall) ID() ID { return ac.id }
 func (ac *AsyncCall) Rejection() error {
 	select {
 	case <-ac.ready:
-		if errors.Is(ac.response.Error, ErrRejected) {
-			return ac.response.Error
+		if refusal, ok := ac.response.Error.(*writeRejection); ok {
+			return refusal.cause
 		}
 	default:
 	}
@@ -848,6 +848,13 @@ func (c *Connection) finishIncoming(req *incomingRequest) {
 	})
 }
 
+// Only the writer can attest to the current message. A failure delivered
+// by the reader or an earlier call can wrap the same transport sentinel.
+type writeRejection struct{ cause error }
+
+func (e *writeRejection) Error() string { return e.cause.Error() }
+func (e *writeRejection) Unwrap() error { return e.cause }
+
 // write is used by all things that write outgoing messages, including replies.
 // it makes sure that writes are atomic
 func (c *Connection) write(ctx context.Context, msg Message) error {
@@ -862,13 +869,21 @@ func (c *Connection) write(ctx context.Context, msg Message) error {
 		}
 		err = s.shuttingDown(ErrConnClosing)
 	})
-	if err == nil {
-		err = c.writer.Write(ctx, msg)
+	if err != nil {
+		return err
 	}
-
-	// For cancelled, rejected, or message-specific failures, we don't set the writeErr (which would
-	// break the connection). They can just be returned to the caller.
-	if _, local := errors.AsType[*MessageError](err); err != nil && ctx.Err() == nil && !local && !errors.Is(err, ErrRejected) {
+	err = c.writer.Write(ctx, msg)
+	if err == nil {
+		return nil
+	}
+	// MessageError may contain a nested rejection after a request was sent.
+	if _, local := errors.AsType[*MessageError](err); local {
+		return err
+	}
+	if errors.Is(err, ErrRejected) {
+		return &writeRejection{cause: err}
+	}
+	if ctx.Err() == nil {
 		// The call to Write failed, and since ctx.Err() is nil we can't attribute
 		// the failure (even indirectly) to Context cancellation. The writer appears
 		// to be broken, and future writes are likely to also fail.
