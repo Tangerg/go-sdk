@@ -435,6 +435,19 @@ type AsyncCall struct {
 // This can be used to cancel the call if needed.
 func (ac *AsyncCall) ID() ID { return ac.id }
 
+// Rejection reports a transport refusal already known when Call returned.
+// When both signals are ready, Await may select ctx.Done instead.
+func (ac *AsyncCall) Rejection() error {
+	select {
+	case <-ac.ready:
+		if errors.Is(ac.response.Error, ErrRejected) {
+			return ac.response.Error
+		}
+	default:
+	}
+	return nil
+}
+
 // retire processes the response to the call.
 //
 // It is an error to call retire more than once: retire is guarded by the

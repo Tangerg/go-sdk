@@ -2571,3 +2571,40 @@ func TestStreamableWriteEvidence(t *testing.T) {
 		t.Fatal("server never received the request")
 	}
 }
+
+func TestRejectedDiscoveryDoesNotSendAnotherRequest(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		cancel bool
+	}{{"authorization failed", false}, {"canceled during authorization", true}} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			failure := errors.New("no credentials")
+			if test.cancel {
+				failure = context.Canceled
+			}
+			var requests atomic.Int32
+			auth := &requestOAuth{inspect: func(request context.Context) error {
+				requests.Add(1)
+				if test.cancel {
+					cancel()
+					return request.Err()
+				}
+				return failure
+			}}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				t.Errorf("unexpected %s after authorization failed", r.Method)
+				w.WriteHeader(http.StatusForbidden)
+			}))
+			defer server.Close()
+			_, err := NewClient(testImpl, nil).Connect(ctx, &StreamableClientTransport{Endpoint: server.URL, OAuthHandler: auth}, nil)
+			if !errors.Is(err, failure) || !errors.Is(err, jsonrpc.ErrRejected) {
+				t.Errorf("discovery lost local rejection: %v", err)
+			}
+			if got := requests.Load(); got != 1 {
+				t.Errorf("authorized %d requests for a rejected discovery, want 1", got)
+			}
+		})
+	}
+}

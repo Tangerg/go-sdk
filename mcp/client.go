@@ -370,6 +370,11 @@ func (c *Client) Connect(ctx context.Context, t Transport, opts *ClientSessionOp
 				return cs, nil
 			}
 
+			// A local rejection provides no evidence about peer capabilities.
+			if ctx.Err() != nil || errors.Is(err, jsonrpc.ErrRejected) {
+				_ = cs.Close()
+				return nil, err
+			}
 			// Try to negotiate a mutually supported version if the server
 			// reports an UnsupportedProtocolVersionError with a supported version.
 			var werr *jsonrpc.Error
