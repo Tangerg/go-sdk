@@ -575,8 +575,8 @@ func TestToolUseContent_UnmarshalJSON(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			wire := &wireContent{}
-			if err := json.Unmarshal([]byte(tt.json), wire); err != nil {
+			var wire wireContent
+			if err := json.Unmarshal([]byte(tt.json), &wire); err != nil {
 				t.Fatalf("Unmarshal() error = %v", err)
 			}
 			got, err := contentFromWire(wire, map[string]bool{"tool_use": true})
@@ -664,8 +664,8 @@ func TestToolResultContent_UnmarshalJSON(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			wire := &wireContent{}
-			if err := json.Unmarshal([]byte(tt.json), wire); err != nil {
+			var wire wireContent
+			if err := json.Unmarshal([]byte(tt.json), &wire); err != nil {
 				t.Fatalf("Unmarshal() error = %v", err)
 			}
 			got, err := contentFromWire(wire, map[string]bool{"tool_result": true})

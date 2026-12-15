@@ -6,8 +6,10 @@ package mcp
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
+	"time"
 
 	internaljson "github.com/Tangerg/go-sdk/internal/json"
 )
@@ -251,18 +253,41 @@ func (a *Annotations) HasPriority() bool {
 // UnmarshalJSON implements [json.Unmarshaler] for Annotations. It records
 // whether priority was present, so that an explicit 0 survives a round trip.
 func (a *Annotations) UnmarshalJSON(data []byte) error {
-	type wire struct {
-		Audience     []Role   `json:"audience,omitempty"`
-		LastModified string   `json:"lastModified,omitempty"`
-		Priority     *float64 `json:"priority,omitempty"`
-	}
-	var w wire
-	if err := internaljson.Unmarshal(data, &w); err != nil {
+	var d contentDecoder
+	if err := internaljson.Unmarshal(data, &d.fields); err != nil {
 		return err
 	}
-	*a = Annotations{Audience: w.Audience, LastModified: w.LastModified}
-	if w.Priority != nil {
-		a.SetPriority(*w.Priority)
+	var next Annotations
+	d.optional("audience", &next.Audience)
+	d.optional("priority", &next.Priority)
+	d.optional("lastModified", &next.LastModified)
+	if d.err != nil {
+		return d.err
+	}
+	_, next.hasPriority = d.fields["priority"]
+	if _, present := d.fields["lastModified"]; present && next.LastModified == "" {
+		return errors.New("empty annotations lastModified")
+	}
+	if err := next.validate(); err != nil {
+		return err
+	}
+	*a = next
+	return nil
+}
+
+func (a Annotations) validate() error {
+	if a.Priority < 0 || a.Priority > 1 {
+		return errors.New("annotations priority must be between 0 and 1")
+	}
+	for _, role := range a.Audience {
+		if role != "user" && role != "assistant" {
+			return fmt.Errorf("invalid annotations audience %q", role)
+		}
+	}
+	if a.LastModified != "" {
+		if _, err := time.Parse(time.RFC3339, a.LastModified); err != nil {
+			return fmt.Errorf("invalid annotations lastModified: %w", err)
+		}
 	}
 	return nil
 }
@@ -270,6 +295,9 @@ func (a *Annotations) UnmarshalJSON(data []byte) error {
 // MarshalJSON implements [json.Marshaler] for Annotations. It emits priority
 // whenever [Annotations.HasPriority] reports true, including a priority of 0.
 func (a Annotations) MarshalJSON() ([]byte, error) {
+	if err := a.validate(); err != nil {
+		return nil, err
+	}
 	type wire struct {
 		Audience     []Role   `json:"audience,omitempty"`
 		LastModified string   `json:"lastModified,omitempty"`
@@ -449,6 +477,9 @@ func (r *CallToolResult) hasContent() bool {
 func (r *CallToolResult) NeedsInput() bool { return r.resultType == resultTypeInputRequired }
 
 func (x *CallToolResult) MarshalJSON() ([]byte, error) {
+	if err := validateToolContent(x.Content); err != nil {
+		return nil, err
+	}
 	type res CallToolResult // avoid recursion
 	type wire struct {
 		res
@@ -470,24 +501,18 @@ func (x *CallToolResult) UnmarshalJSON(data []byte) error {
 	type res CallToolResult // avoid recursion
 	var wire struct {
 		res
-		Content           []*wireContent  `json:"content"`
+		Content           []wireContent   `json:"content"`
 		StructuredContent json.RawMessage `json:"structuredContent"`
 		ResultType        resultType      `json:"resultType"`
 	}
 	if err := internaljson.Unmarshal(data, &wire); err != nil {
 		return err
 	}
-	if len(wire.StructuredContent) > 0 {
-		if err := internaljson.UnmarshalUseNumber(wire.StructuredContent, &wire.res.StructuredContent); err != nil {
-			return err
-		}
-		// A present JSON null is distinct from an omitted structured result.
-		if wire.res.StructuredContent == nil {
-			wire.res.StructuredContent = json.RawMessage("null")
-		}
-	}
 	var err error
-	if wire.res.Content, err = contentsFromWire(wire.Content, nil); err != nil {
+	if wire.res.StructuredContent, err = decodeStructuredContent(wire.StructuredContent); err != nil {
+		return err
+	}
+	if wire.res.Content, err = contentsFromWire(wire.Content, toolContentAllow); err != nil {
 		return err
 	}
 	wire.res.resultType = wire.ResultType
@@ -936,7 +961,7 @@ func (r *CreateMessageResult) UnmarshalJSON(data []byte) error {
 	type result CreateMessageResult // avoid recursion
 	var wire struct {
 		result
-		Content *wireContent `json:"content"`
+		Content wireContent `json:"content"`
 	}
 	if err := internaljson.Unmarshal(data, &wire); err != nil {
 		return err
@@ -1595,6 +1620,36 @@ type Icon struct {
 	Theme IconTheme `json:"theme,omitempty"`
 }
 
+func (i *Icon) UnmarshalJSON(data []byte) error {
+	var d contentDecoder
+	if err := internaljson.Unmarshal(data, &d.fields); err != nil {
+		return err
+	}
+	var next Icon
+	d.required("src", &next.Source)
+	d.optional("mimeType", &next.MIMEType)
+	d.optional("sizes", &next.Sizes)
+	d.optional("theme", &next.Theme)
+	if d.err != nil {
+		return d.err
+	}
+	if _, ok := d.fields["theme"]; ok && !next.Theme.valid() {
+		return fmt.Errorf("invalid icon theme %q", next.Theme)
+	}
+	*i = next
+	return nil
+}
+
+func (t IconTheme) valid() bool { return t == IconThemeDark || t == IconThemeLight }
+
+func (i Icon) MarshalJSON() ([]byte, error) {
+	if i.Theme != "" && !i.Theme.valid() {
+		return nil, fmt.Errorf("invalid icon theme %q", i.Theme)
+	}
+	type icon Icon
+	return json.Marshal(icon(i))
+}
+
 // A prompt or prompt template that the server offers.
 type Prompt struct {
 	// See [specification/2025-06-18/basic/index#general-fields] for notes on _meta
@@ -1654,13 +1709,13 @@ func (m *PromptMessage) UnmarshalJSON(data []byte) error {
 	type msg PromptMessage // avoid recursion
 	var wire struct {
 		msg
-		Content *wireContent `json:"content"`
+		Content wireContent `json:"content"`
 	}
 	if err := internaljson.Unmarshal(data, &wire); err != nil {
 		return err
 	}
 	var err error
-	if wire.msg.Content, err = contentFromWire(wire.Content, nil); err != nil {
+	if wire.msg.Content, err = contentFromWire(wire.Content, toolContentAllow); err != nil {
 		return err
 	}
 	*m = PromptMessage(wire.msg)
@@ -1961,7 +2016,7 @@ func (m *SamplingMessage) UnmarshalJSON(data []byte) error {
 	type msg SamplingMessage // avoid recursion
 	var wire struct {
 		msg
-		Content *wireContent `json:"content"`
+		Content wireContent `json:"content"`
 	}
 	if err := internaljson.Unmarshal(data, &wire); err != nil {
 		return err

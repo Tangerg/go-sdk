@@ -108,6 +108,7 @@ func TestContent(t *testing.T) {
 			},
 			`{"type":"resource","resource":{"uri":"file://foo","mimeType":"text","text":"abc"},"_meta":{"key":"value"},"annotations":{"priority":1}}`,
 		},
+		{&mcp.ResourceLink{URI: "urn:doc"}, `{"type":"resource_link","uri":"urn:doc","name":""}`},
 		{
 			&mcp.ResourceLink{
 				URI:  "file:///path/to/file.txt",
@@ -145,6 +146,79 @@ func TestContent(t *testing.T) {
 		if diff := cmp.Diff(test.in, out.Content[0], cmpopts.IgnoreUnexported(mcp.Annotations{})); diff != "" {
 			t.Errorf("json.Unmarshal(%q) mismatch (-want +got):\n%s", string(got), diff)
 		}
+	}
+}
+
+func TestContentRequiredFields(t *testing.T) {
+	for _, block := range []string{
+		`{"type":"text"}`, `{"type":"text","text":null}`,
+		`{"type":"image","mimeType":"image/png"}`, `{"type":"image","data":"AQ=="}`,
+		`{"type":"audio","mimeType":"audio/wav","data":null}`,
+		`{"type":"audio","mimeType":"audio/wav","data":[1]}`,
+		`{"type":"resource_link","uri":"urn:doc"}`,
+		`{"type":"resource_link","uri":"urn:doc","name":null}`,
+		`{"type":"resource_link","name":""}`,
+		`{"type":"resource"}`, `{"type":"resource","resource":{"text":"x"}}`,
+		`{"type":"resource_link","uri":"urn:doc","name":"","icons":[{}]}`,
+		`{"type":"resource_link","uri":"urn:doc","name":"","icons":[{"src":"urn:i","theme":"invalid"}]}`,
+		`{"type":"text","text":"ok","annotations":{"priority":-1}}`,
+		`{"type":"text","text":"ok","annotations":{"priority":1.5}}`,
+		`{"type":"text","text":"ok","annotations":{"audience":["other"]}}`,
+		`{"type":"text","text":"ok","annotations":{"lastModified":"?"}}`,
+		`{"type":"text","text":"ok","annotations":null}`,
+		`{"type":"text","text":"ok","annotations":{"priority":null}}`,
+		`{"type":"text","text":"ok","annotations":{"lastModified":""}}`,
+		`{"type":"resource_link","uri":"urn:doc","name":"","_meta":null}`,
+		`{"type":"resource_link","uri":"urn:doc","name":"","title":null}`,
+	} {
+		var result mcp.CallToolResult
+		if err := json.Unmarshal([]byte(`{"content":[`+block+`]}`), &result); err == nil {
+			t.Errorf("accepted %s", block)
+		}
+	}
+	if _, err := json.Marshal(&mcp.EmbeddedResource{}); err == nil {
+		t.Error("encoded missing resource")
+	}
+}
+
+func TestInvalidContentAnnotations(t *testing.T) {
+	for _, block := range []mcp.Content{
+		&mcp.TextContent{Text: "x", Annotations: &mcp.Annotations{Priority: 2}},
+		&mcp.ResourceLink{URI: "urn:doc", Icons: []mcp.Icon{{Source: "urn:i", Theme: "unknown"}}},
+	} {
+		if _, err := json.Marshal(block); err == nil {
+			t.Errorf("encoded invalid %T", block)
+		}
+	}
+}
+
+func TestToolContentKinds(t *testing.T) {
+	for _, block := range []mcp.Content{nil, (*mcp.TextContent)(nil), &mcp.ToolResultContent{}, &mcp.ToolUseContent{}} {
+		for _, result := range []any{&mcp.CallToolResult{Content: []mcp.Content{block}}, &mcp.ToolResultContent{Content: []mcp.Content{block}}} {
+			if _, err := json.Marshal(result); err == nil {
+				t.Errorf("%T accepted %T", result, block)
+			}
+		}
+	}
+	var result mcp.CallToolResult
+	if err := json.Unmarshal([]byte(`{"content":[{"type":"text","text":"ok","data":{"x":true}}]}`), &result); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNestedToolContentRoundTrip(t *testing.T) {
+	const block = `{"type":"tool_result","toolUseId":"a","content":[{"type":"text","text":""},{"type":"image","mimeType":"image/png","data":""},{"type":"resource_link","uri":"urn:doc","name":"","size":0}],"structuredContent":9007199254740993}`
+	const input = `{"content":` + block + `,"role":"user"}`
+	var msg mcp.SamplingMessage
+	if err := json.Unmarshal([]byte(input), &msg); err != nil {
+		t.Fatal(err)
+	}
+	got, err := json.Marshal(msg.Content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != block {
+		t.Errorf("nested content = %s", got)
 	}
 }
 
@@ -218,7 +292,7 @@ func TestContentUnmarshal(t *testing.T) {
 				Title:       "A comprehensive example resource",
 				Description: "This resource demonstrates all fields",
 				MIMEType:    "text/plain",
-				// Meta:        mcp.Meta{"custom": "metadata"},
+				Meta:        mcp.Meta{"custom": json.RawMessage(`"metadata"`)},
 				Size:        &valInt64,
 				Annotations: &mcp.Annotations{Audience: []mcp.Role{"user", "assistant"}, LastModified: "2025-01-12T15:00:58Z", Priority: 0.5},
 				Icons:       []mcp.Icon{{Source: "foobar", MIMEType: "image/png", Sizes: []string{"48x48"}, Theme: mcp.IconThemeLight}},
@@ -284,7 +358,6 @@ func TestAnnotationsPriority(t *testing.T) {
 		wantHas  bool
 	}{
 		{`{}`, `{}`, false},
-		{`{"priority":null}`, `{}`, false},
 		{`{"priority":0}`, `{"priority":0}`, true},
 		{`{"priority":0.5}`, `{"priority":0.5}`, true},
 		{`{"priority":1}`, `{"priority":1}`, true},
