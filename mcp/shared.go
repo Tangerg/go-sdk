@@ -165,6 +165,15 @@ func defaultSendingMethodHandler(ctx context.Context, method string, req Request
 	if err := call(ctx, req.GetSession().getConn(), method, params, res); err != nil {
 		return nil, err
 	}
+	// Both manual callers and automatic retries must see the same completion state.
+	if result, ok := res.(multiRoundTripResponse); ok {
+		if !result.NeedsInput() && asksForInput(result) {
+			return nil, fmt.Errorf("calling %q: completed result requests more input", method)
+		}
+		if result.NeedsInput() && result.hasContent() {
+			return nil, fmt.Errorf("calling %q: input-required result includes completed content", method)
+		}
+	}
 	return res, nil
 }
 

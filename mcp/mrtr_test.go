@@ -1785,3 +1785,35 @@ func TestMultiRoundTrip_ReadResource_ManualRetryBypassesCache(t *testing.T) {
 		t.Errorf("handler calls after the third read = %d, want 3", got)
 	}
 }
+
+func TestClientRejectsContradictoryMultiRoundTripResults(t *testing.T) {
+	for _, payload := range []string{
+		`{"content":[],"requestState":"pending"}`,
+		`{"content":[],"inputRequests":{}}`,
+		`{"resultType":"complete","content":[],"requestState":"pending"}`,
+		`{"resultType":"complete","content":[],"inputRequests":{}}`,
+		`{"isError":true,"content":[],"inputRequests":{}}`,
+		`{"resultType":"input_required","inputRequests":{},"content":[{"type":"text","text":"done"}]}`,
+	} {
+		for _, disabled := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/manual=%t", payload, disabled), func(t *testing.T) {
+				var calls atomic.Int32
+				srv := NewServer(testImpl, nil)
+				srv.AddReceivingMiddleware(func(next MethodHandler) MethodHandler {
+					return func(ctx context.Context, method string, req Request) (Result, error) {
+						if method == methodCallTool {
+							calls.Add(1)
+							return &rawJSONResult{raw: payload}, nil
+						}
+						return next(ctx, method, req)
+					}
+				})
+				cs := mustConnect(t, srv, &ClientOptions{MultiRoundTrip: &MultiRoundTripOptions{Disabled: disabled}})
+				result, err := cs.CallTool(t.Context(), &CallToolParams{Name: "act"})
+				if err == nil || result != nil || calls.Load() != 1 || RequestNotSent(err) {
+					t.Fatalf("contradictory result: calls=%d, result=%+v, error=%v", calls.Load(), result, err)
+				}
+			})
+		}
+	}
+}
