@@ -51,7 +51,6 @@ confirmThenGreet
 				"version": "v1.0.0"
 			}
 		},
-		"content": null,
 		"requestState": "step=1",
 		"resultType": "input_required",
 		"inputRequests": {

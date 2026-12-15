@@ -305,7 +305,7 @@ func (r ResourceContents) MarshalJSON() ([]byte, error) {
 }
 
 func (r *ResourceContents) UnmarshalJSON(data []byte) error {
-	var d contentDecoder
+	var d memberDecoder
 	if err := internaljson.Unmarshal(data, &d.fields); err != nil {
 		return err
 	}
@@ -333,35 +333,35 @@ func (r *ResourceContents) UnmarshalJSON(data []byte) error {
 // can share a name with a field of another kind and have a different type.
 type wireContent map[string]json.RawMessage
 
-type contentDecoder struct {
+type memberDecoder struct {
 	fields wireContent
 	err    error
 }
 
-func (d *contentDecoder) required(name string, dst any) {
+func (d *memberDecoder) required(name string, dst any) {
 	if d.err == nil && d.fields[name] == nil {
-		d.err = fmt.Errorf("missing content field %q", name)
+		d.err = fmt.Errorf("missing field %q", name)
 		return
 	}
 	d.optional(name, dst)
 }
 
-func (d *contentDecoder) optional(name string, dst any) {
+func (d *memberDecoder) optional(name string, dst any) {
 	raw := d.fields[name]
 	if d.err != nil || raw == nil {
 		return
 	}
 	if string(raw) == "null" {
-		d.err = fmt.Errorf("null content field %q", name)
+		d.err = fmt.Errorf("null field %q", name)
 		return
 	}
 	if err := internaljson.Unmarshal(raw, dst); err != nil {
-		d.err = fmt.Errorf("content field %q: %w", name, err)
+		d.err = fmt.Errorf("field %q: %w", name, err)
 	}
 }
 
 // A []byte destination also accepts an array of numbers, which is not MCP base64.
-func (d *contentDecoder) binary(name string, dst *[]byte) {
+func (d *memberDecoder) binary(name string, dst *[]byte) {
 	if d.err != nil {
 		return
 	}
@@ -412,7 +412,7 @@ func contentFromWire(wire wireContent, allow map[string]bool) (Content, error) {
 	if wire == nil {
 		return nil, fmt.Errorf("nil content")
 	}
-	d := contentDecoder{fields: wire}
+	d := memberDecoder{fields: wire}
 	var kind string
 	d.required("type", &kind)
 	if d.err != nil {

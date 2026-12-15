@@ -1093,11 +1093,6 @@ func (s *Server) callTool(ctx context.Context, req *CallToolRequest) (*CallToolR
 		if err := validateMultiRoundTripResult(s.opts.Logger, res); err != nil {
 			return nil, err
 		}
-		if res.Content == nil && !asksForInput(res) {
-			res2 := *res
-			res2.Content = []Content{} // avoid "null"
-			res = &res2
-		}
 	}
 	return res, err
 }

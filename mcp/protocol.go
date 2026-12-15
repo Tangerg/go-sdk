@@ -29,6 +29,20 @@ const (
 	resultTypeInputRequired resultType = "input_required"
 )
 
+func (r *resultType) UnmarshalJSON(data []byte) error {
+	var value string
+	if err := internaljson.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	switch resultType(value) {
+	case resultTypeComplete, resultTypeInputRequired:
+		*r = resultType(value)
+		return nil
+	default:
+		return fmt.Errorf("invalid resultType %q", value)
+	}
+}
+
 type completeResultWithType struct {
 	ResultType resultType `json:"resultType,omitempty"`
 }
@@ -253,7 +267,7 @@ func (a *Annotations) HasPriority() bool {
 // UnmarshalJSON implements [json.Unmarshaler] for Annotations. It records
 // whether priority was present, so that an explicit 0 survives a round trip.
 func (a *Annotations) UnmarshalJSON(data []byte) error {
-	var d contentDecoder
+	var d memberDecoder
 	if err := internaljson.Unmarshal(data, &d.fields); err != nil {
 		return err
 	}
@@ -371,7 +385,7 @@ type CallToolResult struct {
 	// When using a [ToolHandlerFor] with structured output, if Content is unset
 	// it will be populated with JSON text content corresponding to the
 	// structured output value.
-	Content []Content `json:"content"`
+	Content []Content `json:"content,omitzero"`
 
 	// StructuredContent is an optional value that represents the structured
 	// result of the tool call. Per SEP-2106, it may marshal to any valid JSON
@@ -487,6 +501,9 @@ func (x *CallToolResult) MarshalJSON() ([]byte, error) {
 		InputRequests json.RawMessage `json:"inputRequests,omitempty"` // shadows res.InputRequests
 	}
 	w := wire{res: res(*x), ResultType: x.resultType}
+	if w.Content == nil && !x.NeedsInput() {
+		w.Content = []Content{}
+	}
 	if x.InputRequests != nil {
 		ir, err := json.Marshal(x.InputRequests)
 		if err != nil {
@@ -498,26 +515,39 @@ func (x *CallToolResult) MarshalJSON() ([]byte, error) {
 }
 
 func (x *CallToolResult) UnmarshalJSON(data []byte) error {
-	type res CallToolResult // avoid recursion
-	var wire struct {
-		res
-		Content           []wireContent   `json:"content"`
-		StructuredContent json.RawMessage `json:"structuredContent"`
-		ResultType        resultType      `json:"resultType"`
-	}
-	if err := internaljson.Unmarshal(data, &wire); err != nil {
+	var d memberDecoder
+	if err := internaljson.Unmarshal(data, &d.fields); err != nil {
 		return err
+	}
+	if d.fields == nil {
+		return errors.New("tool result must be an object")
+	}
+	var result CallToolResult
+	var content []wireContent
+	d.optional("resultType", &result.resultType)
+	d.optional("isError", &result.IsError)
+	d.optional("_meta", &result.Meta)
+	d.optional("inputRequests", &result.InputRequests)
+	d.optional("requestState", &result.RequestState)
+	if result.NeedsInput() || d.fields["structuredContent"] != nil {
+		d.optional("content", &content)
+	} else {
+		d.required("content", &content)
+	}
+	if d.err != nil {
+		return d.err
 	}
 	var err error
-	if wire.res.StructuredContent, err = decodeStructuredContent(wire.StructuredContent); err != nil {
+	if result.StructuredContent, err = decodeStructuredContent(d.fields["structuredContent"]); err != nil {
 		return err
 	}
-	if wire.res.Content, err = contentsFromWire(wire.Content, toolContentAllow); err != nil {
-		return err
+	if content != nil {
+		if result.Content, err = contentsFromWire(content, toolContentAllow); err != nil {
+			return err
+		}
 	}
-	wire.res.resultType = wire.ResultType
-	wire.res.raw = append(json.RawMessage(nil), data...)
-	*x = CallToolResult(wire.res)
+	result.raw = append(json.RawMessage(nil), data...)
+	*x = result
 	return nil
 }
 
@@ -1621,7 +1651,7 @@ type Icon struct {
 }
 
 func (i *Icon) UnmarshalJSON(data []byte) error {
-	var d contentDecoder
+	var d memberDecoder
 	if err := internaljson.Unmarshal(data, &d.fields); err != nil {
 		return err
 	}

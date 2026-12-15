@@ -1421,3 +1421,26 @@ func TestCallToolResultRawKeepsTheReceivedObject(t *testing.T) {
 		t.Errorf("constructed result has raw bytes %s", constructed)
 	}
 }
+
+func TestCallToolResultAdmitsOnlyTypedMembers(t *testing.T) {
+	for _, input := range []string{
+		`null`, `{}`, `{"content":null}`,
+		`{"content":[],"isError":null}`, `{"content":[],"isError":"false"}`,
+		`{"content":[],"resultType":null}`, `{"content":[],"resultType":"pending"}`,
+		`{"content":[],"requestState":null}`, `{"content":[],"inputRequests":null}`,
+		`{"content":[],"_meta":null}`,
+	} {
+		result := CallToolResult{IsError: true}
+		if err := json.Unmarshal([]byte(input), &result); err == nil || !result.IsError {
+			t.Errorf("admitted invalid result or changed receiver for %s: %v", input, err)
+		}
+	}
+	encoded, err := json.Marshal(&CallToolResult{})
+	if err != nil || string(encoded) != `{"content":[]}` {
+		t.Fatalf("empty result = %s, %v", encoded, err)
+	}
+	var input CallToolResult
+	if err := json.Unmarshal([]byte(`{"resultType":"input_required","inputRequests":{}}`), &input); err != nil || !input.NeedsInput() {
+		t.Fatalf("input request = %v, %v", input, err)
+	}
+}
