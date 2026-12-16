@@ -1788,6 +1788,9 @@ func TestMultiRoundTrip_ReadResource_ManualRetryBypassesCache(t *testing.T) {
 
 func TestClientRejectsContradictoryMultiRoundTripResults(t *testing.T) {
 	for _, payload := range []string{
+		`{"content":[],"requestState":""}`,
+		`{"resultType":"input_required","isError":true,"requestState":"retry"}`,
+		`{"resultType":"input_required","structuredContent":null,"inputRequests":{}}`,
 		`{"content":[],"requestState":"pending"}`,
 		`{"content":[],"inputRequests":{}}`,
 		`{"resultType":"complete","content":[],"requestState":"pending"}`,

@@ -985,11 +985,6 @@ func (s *Server) getPrompt(ctx context.Context, req *GetPromptRequest) (*GetProm
 		if err := validateMultiRoundTripResult(s.opts.Logger, res); err != nil {
 			return nil, err
 		}
-		if res.Messages == nil && !asksForInput(res) {
-			res2 := *res
-			res2.Messages = []*PromptMessage{} // avoid "null"
-			res = &res2
-		}
 	}
 	return res, err
 }
@@ -1162,6 +1157,9 @@ func (s *Server) readResource(ctx context.Context, req *ReadResourceRequest) (*R
 	}
 	if res.Contents == nil {
 		return nil, fmt.Errorf("reading resource %s: read handler returned nil information", uri)
+	}
+	if err := checkResultItems(res.Contents, "contents"); err != nil {
+		return nil, err
 	}
 	// As a convenience, populate some fields.
 	for _, c := range res.Contents {

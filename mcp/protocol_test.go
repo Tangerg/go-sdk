@@ -1170,7 +1170,6 @@ func TestInputRequestMapJSON(t *testing.T) {
 
 	t.Run("non-nil empty round-trips", func(t *testing.T) {
 		result := CallToolResult{
-			Content:       []Content{&TextContent{Text: "ok"}},
 			InputRequests: InputRequestMap{},
 		}
 		data, err := json.Marshal(&result)
@@ -1195,7 +1194,6 @@ func TestInputRequestMapJSON(t *testing.T) {
 
 	t.Run("populated round-trips", func(t *testing.T) {
 		result := CallToolResult{
-			Content: []Content{&TextContent{Text: "ok"}},
 			InputRequests: InputRequestMap{
 				"r1": &ElicitParams{Message: "confirm?"},
 			},
@@ -1218,7 +1216,7 @@ func TestInputRequestMapJSON(t *testing.T) {
 
 	t.Run("null entry is rejected", func(t *testing.T) {
 		var got CallToolResult
-		if err := json.Unmarshal([]byte(`{"content":[],"inputRequests":{"r1":null}}`), &got); err == nil {
+		if err := json.Unmarshal([]byte(`{"resultType":"input_required","inputRequests":{"r1":null}}`), &got); err == nil {
 			t.Error("Unmarshal succeeded, want an error for a null input request")
 		}
 	})
@@ -1228,7 +1226,7 @@ func TestInputRequestMapJSON(t *testing.T) {
 	for _, params := range []string{``, `,"params":null`} {
 		t.Run("roots/list without params"+params, func(t *testing.T) {
 			var got CallToolResult
-			data := `{"content":[],"inputRequests":{"r1":{"method":"roots/list"` + params + `}}}`
+			data := `{"resultType":"input_required","inputRequests":{"r1":{"method":"roots/list"` + params + `}}}`
 			if err := json.Unmarshal([]byte(data), &got); err != nil {
 				t.Fatalf("Unmarshal(%s) = %v, want nil", data, err)
 			}
@@ -1345,7 +1343,7 @@ func TestContentUnmarshal(t *testing.T) {
 
 	pm := &PromptMessage{
 		Content: content[0],
-		Role:    "",
+		Role:    "user",
 	}
 	var gotpm PromptMessage
 	roundtrip(pm, &gotpm)
@@ -1442,5 +1440,64 @@ func TestCallToolResultAdmitsOnlyTypedMembers(t *testing.T) {
 	var input CallToolResult
 	if err := json.Unmarshal([]byte(`{"resultType":"input_required","inputRequests":{}}`), &input); err != nil || !input.NeedsInput() {
 		t.Fatalf("input request = %v, %v", input, err)
+	}
+}
+
+func TestMultiRoundTripResultsRejectMalformedRepliesAtomically(t *testing.T) {
+	for _, raw := range []string{
+		`null`, `{}`, `{"messages":null}`, `{"messages":[null]}`,
+		`{"messages":[{"content":{"type":"text","text":"x"}}]}`,
+		`{"messages":[{"role":"system","content":{"type":"text","text":"x"}}]}`,
+		`{"messages":[],"description":null}`, `{"messages":[],"_meta":null}`,
+		`{"messages":[],"requestState":""}`, `{"messages":[],"inputRequests":{}}`,
+		`{"resultType":"input_required","messages":[{"role":"user","content":{"type":"text","text":"done"}}]}`,
+	} {
+		result := GetPromptResult{Description: "original"}
+		if err := json.Unmarshal([]byte(raw), &result); err == nil || result.Description != "original" {
+			t.Errorf("admitted prompt or replaced receiver for %s: %v", raw, err)
+		}
+	}
+	for _, raw := range []string{
+		`null`, `{}`, `{"contents":null}`, `{"contents":[null]}`,
+		`{"contents":[],"ttlMs":null}`, `{"contents":[],"inputRequests":null}`,
+		`{"contents":[],"requestState":"again"}`,
+		`{"resultType":"input_required","contents":[{"uri":"file:///a","text":"done"}]}`,
+	} {
+		result := ReadResourceResult{Cacheable: Cacheable{TTLMs: 73}}
+		if err := json.Unmarshal([]byte(raw), &result); err == nil || result.TTLMs != 73 {
+			t.Errorf("admitted resource or replaced receiver for %s: %v", raw, err)
+		}
+	}
+}
+
+func TestMultiRoundTripResultWireStates(t *testing.T) {
+	for _, tc := range []struct {
+		result multiRoundTripResponse
+		field  string
+	}{
+		{&GetPromptResult{}, "messages"}, {&ReadResourceResult{}, "contents"}, {&CallToolResult{}, "content"},
+	} {
+		for _, pending := range []bool{false, true} {
+			if pending {
+				if err := json.Unmarshal([]byte(`{"resultType":"input_required","inputRequests":{}}`), tc.result); err != nil {
+					t.Fatal(err)
+				}
+			}
+			data, err := json.Marshal(tc.result)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(data, &fields); err != nil {
+				t.Fatal(err)
+			}
+			if pending {
+				if fields[tc.field] != nil || string(fields["inputRequests"]) != "{}" {
+					t.Errorf("unexpected input request %s", data)
+				}
+			} else if string(fields[tc.field]) != "[]" {
+				t.Errorf("missing completion array %s", data)
+			}
+		}
 	}
 }

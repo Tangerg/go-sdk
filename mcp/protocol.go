@@ -72,6 +72,54 @@ func annotateResultType(res Result) {
 	}
 }
 
+func wireResultType(result multiRoundTripResponse, kind resultType) (resultType, error) {
+	if asksForInput(result) {
+		if kind == resultTypeComplete {
+			return "", errors.New("completed result requests more input")
+		}
+		kind = resultTypeInputRequired
+	}
+	if kind == resultTypeInputRequired && result.hasContent() {
+		return "", errors.New("input-required result includes completed content")
+	}
+	return kind, nil
+}
+
+// Check presence before a zero value can erase a conflicting state. A client
+// may automatically repeat the request as soon as this result is decoded.
+func decodeResult(data []byte, kind *resultType, meta *Meta, requests *InputRequestMap, state *string) memberDecoder {
+	var d memberDecoder
+	if d.err = internaljson.Unmarshal(data, &d.fields); d.err != nil {
+		return d
+	}
+	d.optional("resultType", kind)
+	d.optional("_meta", meta)
+	if *kind == resultTypeInputRequired {
+		d.optional("inputRequests", requests)
+		d.optional("requestState", state)
+	} else if d.err == nil && (d.fields["inputRequests"] != nil || d.fields["requestState"] != nil) {
+		d.err = errors.New("completed result requests more input")
+	}
+	return d
+}
+
+func (d *memberDecoder) forbidCompleted(names ...string) {
+	for _, name := range names {
+		if d.err == nil && d.fields[name] != nil {
+			d.err = fmt.Errorf("input-required result includes %q", name)
+		}
+	}
+}
+
+func checkResultItems[T any](items []*T, name string) error {
+	for i, item := range items {
+		if item == nil {
+			return fmt.Errorf("null %s[%d]", name, i)
+		}
+	}
+	return nil
+}
+
 // InputRequest is a type for parameters that a server can include in the response
 // to request input from client (SEP-2322). Implementations are [*ElicitParams],
 // [*CreateMessageParams], [*CreateMessageWithToolsParams], and [*ListRootsParams].
@@ -294,7 +342,7 @@ func (a Annotations) validate() error {
 		return errors.New("annotations priority must be between 0 and 1")
 	}
 	for _, role := range a.Audience {
-		if role != "user" && role != "assistant" {
+		if !role.valid() {
 			return fmt.Errorf("invalid annotations audience %q", role)
 		}
 	}
@@ -421,7 +469,7 @@ type CallToolResult struct {
 	// It is set only when the result needs more client input.
 	// The client must fulfill these and echo the IDs back in InputResponses
 	// when it retries the call.
-	InputRequests InputRequestMap `json:"inputRequests,omitempty"`
+	InputRequests InputRequestMap `json:"inputRequests,omitzero"`
 
 	// RequestState is an opaque string the client must echo back when
 	// retrying after an input-required result. Servers use this to carry
@@ -480,7 +528,7 @@ func (r *CallToolResult) inputRequests() map[string]InputRequest {
 	return r.InputRequests
 }
 func (r *CallToolResult) hasContent() bool {
-	return len(r.Content) > 0 || r.StructuredContent != nil
+	return r.Content != nil || r.StructuredContent != nil || r.IsError
 }
 
 // NeedsInput reports whether this result requires further client input.
@@ -494,45 +542,34 @@ func (x *CallToolResult) MarshalJSON() ([]byte, error) {
 	if err := validateToolContent(x.Content); err != nil {
 		return nil, err
 	}
-	type res CallToolResult // avoid recursion
-	type wire struct {
+	kind, err := wireResultType(x, x.resultType)
+	if err != nil {
+		return nil, err
+	}
+	type res CallToolResult
+	wire := res(*x)
+	if kind != resultTypeInputRequired && wire.Content == nil {
+		wire.Content = []Content{}
+	}
+	return json.Marshal(struct {
 		res
-		ResultType    resultType      `json:"resultType,omitempty"`
-		InputRequests json.RawMessage `json:"inputRequests,omitempty"` // shadows res.InputRequests
-	}
-	w := wire{res: res(*x), ResultType: x.resultType}
-	if w.Content == nil && !x.NeedsInput() {
-		w.Content = []Content{}
-	}
-	if x.InputRequests != nil {
-		ir, err := json.Marshal(x.InputRequests)
-		if err != nil {
-			return nil, err
-		}
-		w.InputRequests = ir
-	}
-	return json.Marshal(w)
+		ResultType resultType `json:"resultType,omitempty"`
+	}{wire, kind})
 }
 
 func (x *CallToolResult) UnmarshalJSON(data []byte) error {
-	var d memberDecoder
-	if err := internaljson.Unmarshal(data, &d.fields); err != nil {
-		return err
-	}
-	if d.fields == nil {
-		return errors.New("tool result must be an object")
-	}
 	var result CallToolResult
+	d := decodeResult(data, &result.resultType, &result.Meta, &result.InputRequests, &result.RequestState)
 	var content []wireContent
-	d.optional("resultType", &result.resultType)
-	d.optional("isError", &result.IsError)
-	d.optional("_meta", &result.Meta)
-	d.optional("inputRequests", &result.InputRequests)
-	d.optional("requestState", &result.RequestState)
-	if result.NeedsInput() || d.fields["structuredContent"] != nil {
-		d.optional("content", &content)
+	if result.NeedsInput() {
+		d.forbidCompleted("content", "structuredContent", "isError")
 	} else {
-		d.required("content", &content)
+		d.optional("isError", &result.IsError)
+		if d.fields["structuredContent"] != nil {
+			d.optional("content", &content)
+		} else {
+			d.required("content", &content)
+		}
 	}
 	if d.err != nil {
 		return d.err
@@ -1116,12 +1153,13 @@ type GetPromptResult struct {
 	// attach additional metadata to their responses.
 	Meta `json:"_meta,omitempty"`
 	// An optional description for the prompt.
-	Description string           `json:"description,omitempty"`
-	Messages    []*PromptMessage `json:"messages"`
+	Description string `json:"description,omitempty"`
+	// Complete results carry an array of non-null messages, even when empty.
+	Messages []*PromptMessage `json:"messages,omitzero"`
 
 	// InputRequests is set when the result needs more client input.
 	// See [CallToolResult.InputRequests].
-	InputRequests InputRequestMap `json:"inputRequests,omitempty"`
+	InputRequests InputRequestMap `json:"inputRequests,omitzero"`
 	// RequestState is the opaque state for multi-round-trip retries.
 	// See [CallToolResult.RequestState].
 	RequestState string `json:"requestState,omitempty"`
@@ -1142,41 +1180,47 @@ func (r *GetPromptResult) inputRequests() map[string]InputRequest {
 	}
 	return r.InputRequests
 }
-func (r *GetPromptResult) hasContent() bool { return len(r.Messages) > 0 }
+func (r *GetPromptResult) hasContent() bool { return r.Messages != nil }
 
 // NeedsInput reports whether this result requires further client input.
 // See [CallToolResult.NeedsInput] for details.
 func (r *GetPromptResult) NeedsInput() bool { return r.resultType == resultTypeInputRequired }
 
 func (x *GetPromptResult) MarshalJSON() ([]byte, error) {
+	kind, err := wireResultType(x, x.resultType)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkResultItems(x.Messages, "messages"); err != nil {
+		return nil, err
+	}
 	type res GetPromptResult
-	type wire struct {
+	wire := res(*x)
+	if kind != resultTypeInputRequired && wire.Messages == nil {
+		wire.Messages = []*PromptMessage{}
+	}
+	return json.Marshal(struct {
 		res
-		ResultType    resultType      `json:"resultType,omitempty"`
-		InputRequests json.RawMessage `json:"inputRequests,omitempty"` // shadows res.InputRequests
-	}
-	w := wire{res: res(*x), ResultType: x.resultType}
-	if x.InputRequests != nil {
-		ir, err := json.Marshal(x.InputRequests)
-		if err != nil {
-			return nil, err
-		}
-		w.InputRequests = ir
-	}
-	return json.Marshal(w)
+		ResultType resultType `json:"resultType,omitempty"`
+	}{wire, kind})
 }
 
 func (x *GetPromptResult) UnmarshalJSON(data []byte) error {
-	type res GetPromptResult
-	var wire struct {
-		res
-		ResultType resultType `json:"resultType"`
+	var result GetPromptResult
+	d := decodeResult(data, &result.resultType, &result.Meta, &result.InputRequests, &result.RequestState)
+	d.optional("description", &result.Description)
+	if result.NeedsInput() {
+		d.forbidCompleted("messages")
+	} else {
+		d.required("messages", &result.Messages)
 	}
-	if err := internaljson.Unmarshal(data, &wire); err != nil {
+	if d.err != nil {
+		return d.err
+	}
+	if err := checkResultItems(result.Messages, "messages"); err != nil {
 		return err
 	}
-	wire.res.resultType = wire.ResultType
-	*x = GetPromptResult(wire.res)
+	*x = result
 	return nil
 }
 
@@ -1733,22 +1777,37 @@ type PromptMessage struct {
 	Role    Role    `json:"role"`
 }
 
-// UnmarshalJSON handles the unmarshalling of content into the Content
-// interface.
-func (m *PromptMessage) UnmarshalJSON(data []byte) error {
-	type msg PromptMessage // avoid recursion
-	var wire struct {
-		msg
-		Content wireContent `json:"content"`
+func (m PromptMessage) MarshalJSON() ([]byte, error) {
+	if !m.Role.valid() {
+		return nil, fmt.Errorf("invalid prompt role %q", m.Role)
 	}
-	if err := internaljson.Unmarshal(data, &wire); err != nil {
+	if err := validateToolContent([]Content{m.Content}); err != nil {
+		return nil, err
+	}
+	type message PromptMessage
+	return json.Marshal(message(m))
+}
+
+func (m *PromptMessage) UnmarshalJSON(data []byte) error {
+	var d memberDecoder
+	if err := internaljson.Unmarshal(data, &d.fields); err != nil {
 		return err
+	}
+	var result PromptMessage
+	var content wireContent
+	d.required("role", &result.Role)
+	d.required("content", &content)
+	if d.err != nil {
+		return d.err
+	}
+	if !result.Role.valid() {
+		return fmt.Errorf("invalid prompt role %q", result.Role)
 	}
 	var err error
-	if wire.msg.Content, err = contentFromWire(wire.Content, toolContentAllow); err != nil {
+	if result.Content, err = contentFromWire(content, toolContentAllow); err != nil {
 		return err
 	}
-	*m = PromptMessage(wire.msg)
+	*m = result
 	return nil
 }
 
@@ -1778,11 +1837,12 @@ type ReadResourceResult struct {
 	// attach additional metadata to their responses.
 	Meta `json:"_meta,omitempty"`
 	Cacheable
-	Contents []*ResourceContents `json:"contents"`
+	// Complete results carry an array of non-null resources, even when empty.
+	Contents []*ResourceContents `json:"contents,omitzero"`
 
 	// InputRequests is set when the result needs more client input.
 	// See [CallToolResult.InputRequests].
-	InputRequests InputRequestMap `json:"inputRequests,omitempty"`
+	InputRequests InputRequestMap `json:"inputRequests,omitzero"`
 	// RequestState is the opaque state for multi-round-trip retries.
 	// See [CallToolResult.RequestState].
 	RequestState string `json:"requestState,omitempty"`
@@ -1808,41 +1868,48 @@ func (r *ReadResourceResult) inputRequests() map[string]InputRequest {
 	}
 	return r.InputRequests
 }
-func (r *ReadResourceResult) hasContent() bool { return len(r.Contents) > 0 }
+func (r *ReadResourceResult) hasContent() bool { return r.Contents != nil }
 
 // NeedsInput reports whether this result requires further client input.
 // See [CallToolResult.NeedsInput] for details.
 func (r *ReadResourceResult) NeedsInput() bool { return r.resultType == resultTypeInputRequired }
 
 func (x *ReadResourceResult) MarshalJSON() ([]byte, error) {
+	kind, err := wireResultType(x, x.resultType)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkResultItems(x.Contents, "contents"); err != nil {
+		return nil, err
+	}
 	type res ReadResourceResult
-	type wire struct {
+	wire := res(*x)
+	if kind != resultTypeInputRequired && wire.Contents == nil {
+		wire.Contents = []*ResourceContents{}
+	}
+	return json.Marshal(struct {
 		res
-		ResultType    resultType      `json:"resultType,omitempty"`
-		InputRequests json.RawMessage `json:"inputRequests,omitempty"` // shadows res.InputRequests
-	}
-	w := wire{res: res(*x), ResultType: x.resultType}
-	if x.InputRequests != nil {
-		ir, err := json.Marshal(x.InputRequests)
-		if err != nil {
-			return nil, err
-		}
-		w.InputRequests = ir
-	}
-	return json.Marshal(w)
+		ResultType resultType `json:"resultType,omitempty"`
+	}{wire, kind})
 }
 
 func (x *ReadResourceResult) UnmarshalJSON(data []byte) error {
-	type res ReadResourceResult
-	var wire struct {
-		res
-		ResultType resultType `json:"resultType"`
+	var result ReadResourceResult
+	d := decodeResult(data, &result.resultType, &result.Meta, &result.InputRequests, &result.RequestState)
+	d.optional("ttlMs", &result.TTLMs)
+	d.optional("cacheScope", &result.CacheScope)
+	if result.NeedsInput() {
+		d.forbidCompleted("contents")
+	} else {
+		d.required("contents", &result.Contents)
 	}
-	if err := internaljson.Unmarshal(data, &wire); err != nil {
+	if d.err != nil {
+		return d.err
+	}
+	if err := checkResultItems(result.Contents, "contents"); err != nil {
 		return err
 	}
-	wire.res.resultType = wire.ResultType
-	*x = ReadResourceResult(wire.res)
+	*x = result
 	return nil
 }
 
@@ -1927,6 +1994,8 @@ type ResourceTemplate struct {
 
 // The sender or recipient of messages and data in a conversation.
 type Role string
+
+func (r Role) valid() bool { return r == "user" || r == "assistant" }
 
 // Represents a root directory or file that the server can operate on.
 //

@@ -51,8 +51,6 @@ confirmThenGreet
 				"version": "v1.0.0"
 			}
 		},
-		"requestState": "step=1",
-		"resultType": "input_required",
 		"inputRequests": {
 			"who": {
 				"method": "elicitation/create",
@@ -69,7 +67,9 @@ confirmThenGreet
 					}
 				}
 			}
-		}
+		},
+		"requestState": "step=1",
+		"resultType": "input_required"
 	}
 }
 {
