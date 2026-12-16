@@ -125,14 +125,14 @@ type imageAudioWire struct {
 
 // ResourceLink is a link to a resource
 type ResourceLink struct {
-	MIMEType    string       `json:"mimeType,omitempty"`
-	URI         string       `json:"uri"`
-	Name        string       `json:"name"`
-	Title       string       `json:"title,omitempty"`
-	Description string       `json:"description,omitempty"`
-	Size        *int64       `json:"size,omitempty"`
-	Meta        Meta         `json:"_meta,omitempty"`
-	Annotations *Annotations `json:"annotations,omitempty"`
+	MIMEType    string        `json:"mimeType,omitempty"`
+	URI         string        `json:"uri"`
+	Name        string        `json:"name"`
+	Title       string        `json:"title,omitempty"`
+	Description string        `json:"description,omitempty"`
+	Size        *ResourceSize `json:"size,omitempty"`
+	Meta        Meta          `json:"_meta,omitempty"`
+	Annotations *Annotations  `json:"annotations,omitempty"`
 	// Icons for the resource link, if any.
 	Icons []Icon `json:"icons,omitempty"`
 }

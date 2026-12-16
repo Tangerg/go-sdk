@@ -274,7 +274,7 @@ func TestEmbeddedResource(t *testing.T) {
 // TestContentUnmarshal tests that unmarshaling JSON into various Content types
 // works correctly, including when the Content fields are initially nil.
 func TestContentUnmarshal(t *testing.T) {
-	valInt64 := int64(24)
+	size := mcp.ResourceSize(24)
 	tests := []struct {
 		name          string
 		json          string
@@ -292,7 +292,7 @@ func TestContentUnmarshal(t *testing.T) {
 				Description: "This resource demonstrates all fields",
 				MIMEType:    "text/plain",
 				Meta:        mcp.Meta{"custom": json.RawMessage(`"metadata"`)},
-				Size:        &valInt64,
+				Size:        &size,
 				Annotations: &mcp.Annotations{Audience: []mcp.Role{"user", "assistant"}, LastModified: "2025-01-12T15:00:58Z", Priority: "0.5"},
 				Icons:       []mcp.Icon{{Source: "foobar", MIMEType: "image/png", Sizes: []string{"48x48"}, Theme: mcp.IconThemeLight}},
 			},
@@ -429,6 +429,35 @@ func TestAnnotationPriorityPreservesExactRange(t *testing.T) {
 		var value mcp.Annotations
 		if err := json.Unmarshal([]byte(`{"priority":`+token+`}`), &value); err == nil {
 			t.Errorf("accepted invalid priority %s", token)
+		}
+	}
+}
+
+func TestResourceSizeIsAnExactInteger(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want int64
+	}{
+		{"1.0", 1}, {"1e3", 1000}, {"-0.0", 0}, {"9.223372036854775807e18", 9223372036854775807}, {"-9223372036854775808.0", -9223372036854775808},
+	} {
+		var reply mcp.CallToolResult
+		if err := json.Unmarshal([]byte(`{"content":[{"type":"resource_link","uri":"urn:a","name":"doc","size":`+tc.raw+`}]}`), &reply); err != nil {
+			t.Errorf("link size %s: %v", tc.raw, err)
+			continue
+		}
+		link := reply.Content[0].(*mcp.ResourceLink)
+		if link.Size == nil || int64(*link.Size) != tc.want {
+			t.Errorf("link size %s was lost or changed", tc.raw)
+		}
+		var resource mcp.Resource
+		if err := json.Unmarshal([]byte(`{"size":`+tc.raw+`}`), &resource); err != nil || int64(resource.Size) != tc.want {
+			t.Errorf("listed size %s: got %v, %v", tc.raw, resource.Size, err)
+		}
+	}
+	for _, raw := range []string{`"12"`, "null", "1.00000000000000000001", "-1e-500", "9223372036854775808", "-9223372036854775809.0", "1e500"} {
+		var reply mcp.CallToolResult
+		if err := json.Unmarshal([]byte(`{"content":[{"type":"resource_link","uri":"urn:a","name":"doc","size":`+raw+`}]}`), &reply); err == nil {
+			t.Errorf("accepted size %s", raw)
 		}
 	}
 }

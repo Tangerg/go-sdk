@@ -1884,6 +1884,20 @@ func (x *ReadResourceResult) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// ResourceSize is a byte count representable as a signed 64-bit integer.
+// JSON Schema integer is a numeric constraint. Decimals and exponents can
+// denote integers too, including values outside the exact range of float64.
+type ResourceSize int64
+
+func (s *ResourceSize) UnmarshalJSON(data []byte) error {
+	n, ok := new(big.Rat).SetString(string(data))
+	if !ok || !n.IsInt() || !n.Num().IsInt64() {
+		return errors.New("resource size must be a signed 64-bit integer")
+	}
+	*s = ResourceSize(n.Num().Int64())
+	return nil
+}
+
 // A known resource that the server is capable of reading.
 type Resource struct {
 	// See [specification/2025-06-18/basic/index#general-fields] for notes on _meta
@@ -1906,7 +1920,7 @@ type Resource struct {
 	//
 	// This can be used by Hosts to display file sizes and estimate context window
 	// usage.
-	Size int64 `json:"size,omitempty"`
+	Size ResourceSize `json:"size,omitempty"`
 	// Intended for UI and end-user contexts — optimized to be human-readable and
 	// easily understood, even by those unfamiliar with domain-specific terminology.
 	//
