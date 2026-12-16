@@ -1274,6 +1274,38 @@ func (cs *ClientSession) ListTools(ctx context.Context, params *ListToolsParams)
 	return result, nil
 }
 
+// Check the negotiated contract before the multi-round-trip middleware
+// can interpret a response as permission to repeat a dispatched request.
+func (cs *ClientSession) checkResult(res Result) error {
+	var kind resultType
+	switch r := res.(type) {
+	case *CallToolResult:
+		kind = r.resultType
+		if !cs.usesNewProtocol() && r.StructuredContent != nil {
+			if _, ok := r.StructuredContent.(map[string]any); !ok {
+				return errors.New("legacy structuredContent must be an object")
+			}
+		}
+	case *GetPromptResult:
+		kind = r.resultType
+	case *ReadResourceResult:
+		kind = r.resultType
+	default:
+		return nil
+	}
+	switch kind {
+	case "":
+		if cs.usesNewProtocol() {
+			return errors.New("missing resultType on a multi-round-trip response")
+		}
+	case resultTypeInputRequired:
+		if !cs.usesNewProtocol() {
+			return errors.New("legacy session cannot request another input round")
+		}
+	}
+	return nil
+}
+
 // CallTool calls the tool with the given parameters.
 //
 // The params.Arguments can be any value that marshals into a JSON object.

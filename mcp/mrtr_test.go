@@ -1820,3 +1820,78 @@ func TestClientRejectsContradictoryMultiRoundTripResults(t *testing.T) {
 		}
 	}
 }
+
+func TestNegotiatedToolResults(t *testing.T) {
+	for _, test := range []struct {
+		wire           string
+		legacy, modern bool
+	}{
+		{`{"content":[],"structuredContent":{"count":9007199254740993}}`, true, false},
+		{`{"resultType":"complete","content":[],"structuredContent":{"count":9007199254740993}}`, true, true},
+		{`{"resultType":"complete","structuredContent":{}}`, false, false},
+		{`{"resultType":"complete","content":[],"structuredContent":null}`, false, true},
+		{`{"resultType":"complete","content":[],"structuredContent":[1]}`, false, true},
+		{`{"resultType":"complete","content":[],"structuredContent":false}`, false, true},
+		{`{"resultType":"complete","content":[],"structuredContent":5}`, false, true},
+		{`{"resultType":"complete","content":[],"structuredContent":"x"}`, false, true},
+	} {
+		for _, modern := range []bool{false, true} {
+			t.Run(fmt.Sprintf("modern=%v/%s", modern, test.wire), func(t *testing.T) {
+				srv := NewServer(testImpl, nil)
+				srv.AddReceivingMiddleware(func(next MethodHandler) MethodHandler {
+					return func(ctx context.Context, method string, req Request) (Result, error) {
+						if method == methodCallTool {
+							return &rawJSONResult{raw: test.wire}, nil
+						}
+						return next(ctx, method, req)
+					}
+				})
+				connect, want := mustConnectOldProtocol, test.legacy
+				if modern {
+					connect, want = mustConnect, test.modern
+				}
+				cs := connect(t, srv, nil)
+				result, err := cs.CallTool(t.Context(), &CallToolParams{Name: "read"})
+				if want {
+					if err != nil || string(result.Raw()) != test.wire {
+						t.Fatalf("result=%v, error=%v", result, err)
+					}
+				} else if result != nil || err == nil || RequestNotSent(err) {
+					t.Fatalf("invalid response lost its uncertainty: result=%v, error=%v", result, err)
+				}
+			})
+		}
+	}
+}
+
+func TestLegacyToolResultCannotStartAnotherRound(t *testing.T) {
+	var calls atomic.Int32
+	srv := NewServer(testImpl, nil)
+	srv.AddReceivingMiddleware(func(next MethodHandler) MethodHandler {
+		return func(ctx context.Context, method string, req Request) (Result, error) {
+			if method == methodCallTool {
+				calls.Add(1)
+				return &rawJSONResult{raw: `{"resultType":"input_required","requestState":"repeat"}`}, nil
+			}
+			return next(ctx, method, req)
+		}
+	})
+	cs := mustConnectOldProtocol(t, srv, nil)
+	result, err := cs.CallTool(t.Context(), &CallToolParams{Name: "write"})
+	if err == nil || result != nil || calls.Load() != 1 || RequestNotSent(err) {
+		t.Fatalf("calls=%d, result=%v, error=%v", calls.Load(), result, err)
+	}
+}
+
+func TestLegacyServerChecksEncodedStructuredContent(t *testing.T) {
+	srv := NewServer(testImpl, nil)
+	srv.AddTool(&Tool{Name: "read", InputSchema: json.RawMessage(`{"type":"object"}`)}, func(context.Context, *CallToolRequest) (*CallToolResult, error) {
+		return &CallToolResult{StructuredContent: json.RawMessage(`[1]`)}, nil
+	})
+	cs := mustConnectOldProtocol(t, srv, nil)
+	_, err := cs.CallTool(t.Context(), &CallToolParams{Name: "read"})
+	var wire *jsonrpc.Error
+	if !errors.As(err, &wire) || wire.Code != jsonrpc.CodeInternalError {
+		t.Fatalf("server returned invalid structured data: %v", err)
+	}
+}

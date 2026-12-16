@@ -2215,7 +2215,7 @@ func TestStreamableClientHandlerErrorPropagation(t *testing.T) {
 							if callsServed.Add(1) == 1 {
 								return test.callBody, test.callStatus
 							}
-							return jsonBody(t, resp(r.ID.Raw().(int64), &CallToolResult{}, nil)), 0
+							return jsonBody(t, resp(r.ID.Raw().(int64), &CallToolResult{resultType: resultTypeComplete}, nil)), 0
 						},
 						optional: true,
 					},

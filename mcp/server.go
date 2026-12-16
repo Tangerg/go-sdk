@@ -2367,11 +2367,24 @@ func (ss *ServerSession) handle(ctx context.Context, req *jsonrpc.Request) (any,
 	}
 	// A middleware can return a typed nil value that satisfies the Result
 	// interface. Annotating that value panics.
-	if validatedMeta.usesNewProtocol && res != nil && !res.isNil() {
+	if res == nil || res.isNil() {
+		return res, nil
+	}
+	if validatedMeta.usesNewProtocol {
 		annotateResultType(res)
 		if err := annotateServerInfo(res, ss.server.impl); err != nil {
 			return nil, err
 		}
+	} else if tool, ok := res.(*CallToolResult); ok && tool.StructuredContent != nil {
+		// A custom marshaler can change the shape. Send exactly the value
+		// checked for the negotiated protocol without calling it twice.
+		raw, err := json.Marshal(tool.StructuredContent)
+		if err != nil || raw[0] != '{' {
+			return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "legacy structuredContent must encode a JSON object"}
+		}
+		reply := *tool
+		reply.StructuredContent = json.RawMessage(raw)
+		return &reply, nil
 	}
 	return res, nil
 }

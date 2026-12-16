@@ -165,6 +165,11 @@ func defaultSendingMethodHandler(ctx context.Context, method string, req Request
 	if err := call(ctx, req.GetSession().getConn(), method, params, res); err != nil {
 		return nil, err
 	}
+	if cs, ok := req.GetSession().(*ClientSession); ok {
+		if err := cs.checkResult(res); err != nil {
+			return nil, err
+		}
+	}
 	return res, nil
 }
 

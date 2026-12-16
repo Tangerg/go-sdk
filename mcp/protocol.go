@@ -436,9 +436,9 @@ type CallToolResult struct {
 	Content []Content `json:"content,omitzero"`
 
 	// StructuredContent is an optional value that represents the structured
-	// result of the tool call. Per SEP-2106, it may marshal to any valid JSON
-	// value (object, array, or primitive) conforming to the tool's
-	// [Tool.OutputSchema].
+	// result of the tool call. A legacy session requires a JSON object.
+	// Starting with protocol 2026-07-28 (SEP-2106), any JSON value that
+	// conforms to [Tool.OutputSchema] is permitted.
 	// Numbers received from the wire are represented as [json.Number] to preserve
 	// their exact values.
 	//
@@ -565,11 +565,7 @@ func (x *CallToolResult) UnmarshalJSON(data []byte) error {
 		d.forbidCompleted("content", "structuredContent", "isError")
 	} else {
 		d.optional("isError", &result.IsError)
-		if d.fields["structuredContent"] != nil {
-			d.optional("content", &content)
-		} else {
-			d.required("content", &content)
-		}
+		d.required("content", &content)
 	}
 	if d.err != nil {
 		return d.err
