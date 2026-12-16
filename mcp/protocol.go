@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/big"
 	"time"
 
 	internaljson "github.com/Tangerg/go-sdk/internal/json"
@@ -290,30 +291,11 @@ type Annotations struct {
 	// effectively required, while 0 means "least important," and indicates that the
 	// data is entirely optional.
 	//
-	// A zero Priority assigned directly is treated as unset and omitted when
-	// marshaling. To send an explicit priority of 0, use [Annotations.SetPriority].
-	// A priority received on the wire, including 0, is preserved when the
-	// annotations are marshaled again.
-	Priority float64 `json:"priority,omitempty"`
-
-	hasPriority bool // set by UnmarshalJSON or SetPriority
+	// The empty string means absent. An explicit "0" and every other
+	// accepted decimal retain their original numeric token.
+	Priority json.Number `json:"priority,omitempty"`
 }
 
-// SetPriority sets the priority and marks it as explicitly present, so that a
-// priority of 0 (least important) is not omitted when marshaling.
-func (a *Annotations) SetPriority(p float64) {
-	a.Priority = p
-	a.hasPriority = true
-}
-
-// HasPriority reports whether a priority was explicitly set with
-// [Annotations.SetPriority], received on the wire, or assigned a non-zero value.
-func (a *Annotations) HasPriority() bool {
-	return a.hasPriority || a.Priority != 0
-}
-
-// UnmarshalJSON implements [json.Unmarshaler] for Annotations. It records
-// whether priority was present, so that an explicit 0 survives a round trip.
 func (a *Annotations) UnmarshalJSON(data []byte) error {
 	var d memberDecoder
 	if err := internaljson.Unmarshal(data, &d.fields); err != nil {
@@ -321,12 +303,11 @@ func (a *Annotations) UnmarshalJSON(data []byte) error {
 	}
 	var next Annotations
 	d.optional("audience", &next.Audience)
-	d.optional("priority", &next.Priority)
+	next.Priority = json.Number(d.fields["priority"])
 	d.optional("lastModified", &next.LastModified)
 	if d.err != nil {
 		return d.err
 	}
-	_, next.hasPriority = d.fields["priority"]
 	if _, present := d.fields["lastModified"]; present && next.LastModified == "" {
 		return errors.New("empty annotations lastModified")
 	}
@@ -338,8 +319,16 @@ func (a *Annotations) UnmarshalJSON(data []byte) error {
 }
 
 func (a Annotations) validate() error {
-	if a.Priority < 0 || a.Priority > 1 {
-		return errors.New("annotations priority must be between 0 and 1")
+	if a.Priority != "" {
+		// Rat accepts forms outside JSON. Validate the token before checking
+		// its exact bounds so rounding cannot turn a violation into 0 or 1.
+		if _, err := json.Marshal(a.Priority); err != nil {
+			return fmt.Errorf("invalid annotations priority: %w", err)
+		}
+		p, ok := new(big.Rat).SetString(a.Priority.String())
+		if !ok || p.Sign() < 0 || p.Num().Cmp(p.Denom()) > 0 {
+			return errors.New("annotations priority must be between 0 and 1")
+		}
 	}
 	for _, role := range a.Audience {
 		if !role.valid() {
@@ -354,26 +343,12 @@ func (a Annotations) validate() error {
 	return nil
 }
 
-// MarshalJSON implements [json.Marshaler] for Annotations. It emits priority
-// whenever [Annotations.HasPriority] reports true, including a priority of 0.
 func (a Annotations) MarshalJSON() ([]byte, error) {
 	if err := a.validate(); err != nil {
 		return nil, err
 	}
-	type wire struct {
-		Audience     []Role   `json:"audience,omitempty"`
-		LastModified string   `json:"lastModified,omitempty"`
-		Priority     *float64 `json:"priority,omitempty"`
-	}
-	w := wire{
-		Audience:     a.Audience,
-		LastModified: a.LastModified,
-	}
-	if a.HasPriority() {
-		p := a.Priority
-		w.Priority = &p
-	}
-	return json.Marshal(w)
+	type wire Annotations
+	return json.Marshal(wire(a))
 }
 
 // CallToolParams is used by clients to call a tool.

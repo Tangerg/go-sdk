@@ -12,7 +12,6 @@ import (
 
 	"github.com/Tangerg/go-sdk/mcp"
 	"github.com/google/go-cmp/cmp"
-	"github.com/google/go-cmp/cmp/cmpopts"
 )
 
 func TestContent(t *testing.T) {
@@ -36,7 +35,7 @@ func TestContent(t *testing.T) {
 			&mcp.TextContent{
 				Text:        "hello",
 				Meta:        mcp.Meta{"key": json.RawMessage("\"value\"")},
-				Annotations: &mcp.Annotations{Priority: 1.0},
+				Annotations: &mcp.Annotations{Priority: "1"},
 			},
 			`{"type":"text","text":"hello","_meta":{"key":"value"},"annotations":{"priority":1}}`,
 		},
@@ -60,7 +59,7 @@ func TestContent(t *testing.T) {
 				Data:        []byte("a1b2c3"),
 				MIMEType:    "image/png",
 				Meta:        mcp.Meta{"key": json.RawMessage("\"value\"")},
-				Annotations: &mcp.Annotations{Priority: 1.0},
+				Annotations: &mcp.Annotations{Priority: "1"},
 			},
 			`{"type":"image","mimeType":"image/png","data":"YTFiMmMz","_meta":{"key":"value"},"annotations":{"priority":1}}`,
 		},
@@ -84,7 +83,7 @@ func TestContent(t *testing.T) {
 				Data:        []byte("a1b2c3"),
 				MIMEType:    "audio/wav",
 				Meta:        mcp.Meta{"key": json.RawMessage("\"value\"")},
-				Annotations: &mcp.Annotations{Priority: 1.0},
+				Annotations: &mcp.Annotations{Priority: "1"},
 			},
 			`{"type":"audio","mimeType":"audio/wav","data":"YTFiMmMz","_meta":{"key":"value"},"annotations":{"priority":1}}`,
 		},
@@ -104,7 +103,7 @@ func TestContent(t *testing.T) {
 			&mcp.EmbeddedResource{
 				Resource:    &mcp.ResourceContents{URI: "file://foo", MIMEType: "text", Text: "abc"},
 				Meta:        mcp.Meta{"key": json.RawMessage("\"value\"")},
-				Annotations: &mcp.Annotations{Priority: 1.0},
+				Annotations: &mcp.Annotations{Priority: "1"},
 			},
 			`{"type":"resource","resource":{"uri":"file://foo","mimeType":"text","text":"abc"},"_meta":{"key":"value"},"annotations":{"priority":1}}`,
 		},
@@ -143,7 +142,7 @@ func TestContent(t *testing.T) {
 		if err := json.Unmarshal([]byte(result), &out); err != nil {
 			t.Fatal(err)
 		}
-		if diff := cmp.Diff(test.in, out.Content[0], cmpopts.IgnoreUnexported(mcp.Annotations{})); diff != "" {
+		if diff := cmp.Diff(test.in, out.Content[0]); diff != "" {
 			t.Errorf("json.Unmarshal(%q) mismatch (-want +got):\n%s", string(got), diff)
 		}
 	}
@@ -183,7 +182,7 @@ func TestContentRequiredFields(t *testing.T) {
 
 func TestInvalidContentAnnotations(t *testing.T) {
 	for _, block := range []mcp.Content{
-		&mcp.TextContent{Text: "x", Annotations: &mcp.Annotations{Priority: 2}},
+		&mcp.TextContent{Text: "x", Annotations: &mcp.Annotations{Priority: "2"}},
 		&mcp.ResourceLink{URI: "urn:doc", Icons: []mcp.Icon{{Source: "urn:i", Theme: "unknown"}}},
 	} {
 		if _, err := json.Marshal(block); err == nil {
@@ -294,7 +293,7 @@ func TestContentUnmarshal(t *testing.T) {
 				MIMEType:    "text/plain",
 				Meta:        mcp.Meta{"custom": json.RawMessage(`"metadata"`)},
 				Size:        &valInt64,
-				Annotations: &mcp.Annotations{Audience: []mcp.Role{"user", "assistant"}, LastModified: "2025-01-12T15:00:58Z", Priority: 0.5},
+				Annotations: &mcp.Annotations{Audience: []mcp.Role{"user", "assistant"}, LastModified: "2025-01-12T15:00:58Z", Priority: "0.5"},
 				Icons:       []mcp.Icon{{Source: "foobar", MIMEType: "image/png", Sizes: []string{"48x48"}, Theme: mcp.IconThemeLight}},
 			},
 		},
@@ -315,7 +314,7 @@ func TestContentUnmarshal(t *testing.T) {
 			}
 
 			// Verify that the Content field was properly populated
-			if diff := cmp.Diff(tt.expectContent, tt.content, cmpopts.IgnoreUnexported(mcp.Annotations{})); diff != "" {
+			if diff := cmp.Diff(tt.expectContent, tt.content); diff != "" {
 				t.Errorf("Content is not equal: %v", diff)
 			}
 		})
@@ -323,21 +322,16 @@ func TestContentUnmarshal(t *testing.T) {
 }
 
 func TestAnnotationsPriority(t *testing.T) {
-	withPriority := func(p float64) *mcp.Annotations {
-		a := &mcp.Annotations{}
-		a.SetPriority(p)
-		return a
-	}
 	for _, test := range []struct {
 		name    string
 		in      *mcp.Annotations
 		want    string
 		wantHas bool
 	}{
-		{"zero Priority field", &mcp.Annotations{}, `{}`, false},
-		{"non-zero Priority field", &mcp.Annotations{Priority: 0.5}, `{"priority":0.5}`, true},
-		{"SetPriority(0)", withPriority(0), `{"priority":0}`, true},
-		{"SetPriority(1)", withPriority(1), `{"priority":1}`, true},
+		{"unset Priority", &mcp.Annotations{}, `{}`, false},
+		{"non-zero Priority field", &mcp.Annotations{Priority: "0.5"}, `{"priority":0.5}`, true},
+		{"explicit zero", &mcp.Annotations{Priority: "0"}, `{"priority":0}`, true},
+		{"explicit one", &mcp.Annotations{Priority: "1"}, `{"priority":1}`, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			got, err := json.Marshal(test.in)
@@ -347,8 +341,8 @@ func TestAnnotationsPriority(t *testing.T) {
 			if string(got) != test.want {
 				t.Errorf("json.Marshal = %s, want %s", got, test.want)
 			}
-			if has := test.in.HasPriority(); has != test.wantHas {
-				t.Errorf("HasPriority() = %v, want %v", has, test.wantHas)
+			if has := test.in.Priority != ""; has != test.wantHas {
+				t.Errorf("priority present = %v, want %v", has, test.wantHas)
 			}
 		})
 	}
@@ -372,8 +366,8 @@ func TestAnnotationsPriority(t *testing.T) {
 			if err := json.Unmarshal([]byte(test.in), &a); err != nil {
 				t.Fatal(err)
 			}
-			if has := a.HasPriority(); has != test.wantHas {
-				t.Errorf("HasPriority() = %v, want %v", has, test.wantHas)
+			if has := a.Priority != ""; has != test.wantHas {
+				t.Errorf("priority present = %v, want %v", has, test.wantHas)
 			}
 			got, err := json.Marshal(&a)
 			if err != nil {
@@ -417,5 +411,24 @@ func TestAnnotationsPriority(t *testing.T) {
 	}
 	if want := `"annotations":{"priority":0}`; !strings.Contains(string(got), want) {
 		t.Errorf("resource round trip = %s, want it to contain %s", got, want)
+	}
+}
+
+func TestAnnotationPriorityPreservesExactRange(t *testing.T) {
+	for _, token := range []string{"-0", "0.500000000000000000001", "1e-500", "1.0"} {
+		raw := `{"priority":` + token + `}`
+		var value mcp.Annotations
+		if err := json.Unmarshal([]byte(raw), &value); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := json.Marshal(value); err != nil || string(got) != raw {
+			t.Errorf("priority changed: %s -> %s, %v", raw, got, err)
+		}
+	}
+	for _, token := range []string{"1.0000000000000000001", "-1e-500", `"0.5"`, "null", "true"} {
+		var value mcp.Annotations
+		if err := json.Unmarshal([]byte(`{"priority":`+token+`}`), &value); err == nil {
+			t.Errorf("accepted invalid priority %s", token)
+		}
 	}
 }
