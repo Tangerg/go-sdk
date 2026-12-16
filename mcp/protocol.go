@@ -10,9 +10,9 @@ import (
 	"fmt"
 	"maps"
 	"math/big"
-	"time"
 
 	internaljson "github.com/Tangerg/go-sdk/internal/json"
+	validation "github.com/santhosh-tekuri/jsonschema/v6"
 )
 
 // resultType indicates whether a result is complete or requires further input
@@ -318,6 +318,18 @@ func (a *Annotations) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// Validate the declared date-time without parsing it into a clock. time.Parse
+// accepts malformed offsets and cannot represent a leap second.
+var annotationDateTime = func() *validation.Schema {
+	const id = "urn:mcp:annotations:lastModified"
+	compiler := validation.NewCompiler()
+	compiler.AssertFormat()
+	if err := compiler.AddResource(id, map[string]any{"format": "date-time"}); err != nil {
+		panic(err)
+	}
+	return compiler.MustCompile(id)
+}()
+
 func (a Annotations) validate() error {
 	if a.Priority != "" {
 		// Rat accepts forms outside JSON. Validate the token before checking
@@ -336,7 +348,7 @@ func (a Annotations) validate() error {
 		}
 	}
 	if a.LastModified != "" {
-		if _, err := time.Parse(time.RFC3339, a.LastModified); err != nil {
+		if err := annotationDateTime.Validate(a.LastModified); err != nil {
 			return fmt.Errorf("invalid annotations lastModified: %w", err)
 		}
 	}
@@ -1673,10 +1685,17 @@ func (i *Icon) UnmarshalJSON(data []byte) error {
 	var next Icon
 	d.required("src", &next.Source)
 	d.optional("mimeType", &next.MIMEType)
-	d.optional("sizes", &next.Sizes)
+	var sizes []*string
+	d.optional("sizes", &sizes)
 	d.optional("theme", &next.Theme)
 	if d.err != nil {
 		return d.err
+	}
+	for _, size := range sizes {
+		if size == nil {
+			return errors.New("icon sizes must be strings")
+		}
+		next.Sizes = append(next.Sizes, *size)
 	}
 	if _, ok := d.fields["theme"]; ok && !next.Theme.valid() {
 		return fmt.Errorf("invalid icon theme %q", next.Theme)

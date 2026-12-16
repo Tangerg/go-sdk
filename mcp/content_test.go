@@ -158,6 +158,7 @@ func TestContentRequiredFields(t *testing.T) {
 		`{"type":"resource_link","uri":"urn:doc","name":null}`,
 		`{"type":"resource_link","name":""}`,
 		`{"type":"resource"}`, `{"type":"resource","resource":{"text":"x"}}`,
+		`{"type":"resource_link","uri":"urn:icon","name":"doc","icons":[{"src":"urn:i","sizes":["32x32",null]}]}`,
 		`{"type":"resource_link","uri":"urn:doc","name":"","icons":[{}]}`,
 		`{"type":"resource_link","uri":"urn:doc","name":"","icons":[{"src":"urn:i","theme":"invalid"}]}`,
 		`{"type":"text","text":"ok","annotations":{"priority":-1}}`,
@@ -458,6 +459,27 @@ func TestResourceSizeIsAnExactInteger(t *testing.T) {
 		var reply mcp.CallToolResult
 		if err := json.Unmarshal([]byte(`{"content":[{"type":"resource_link","uri":"urn:a","name":"doc","size":`+raw+`}]}`), &reply); err == nil {
 			t.Errorf("accepted size %s", raw)
+		}
+	}
+}
+
+func TestAnnotationDateTimes(t *testing.T) {
+	for _, stamp := range []string{"2024-02-29T23:59:00Z", "2025-01-01t00:00:00z", "2016-12-31T23:59:60Z", "2017-01-01T00:59:60+01:00"} {
+		original := mcp.Annotations{LastModified: stamp}
+		data, err := json.Marshal(original)
+		if err != nil {
+			t.Errorf("lastModified %s: %v", stamp, err)
+			continue
+		}
+		var a mcp.Annotations
+		if err := json.Unmarshal(data, &a); err != nil || a.LastModified != stamp {
+			t.Errorf("lastModified %s: got %q, %v", stamp, a.LastModified, err)
+		}
+	}
+	for _, stamp := range []string{"2025-02-29T00:00:00Z", "2000-01-01T0:00:00Z", "2000-01-01T00:00:00,001Z", "2000-01-01T00:00:00+24:00", "2000-01-01T00:00:00+23:60", "2000-01-01T00:10:60Z"} {
+		var a mcp.Annotations
+		if err := json.Unmarshal([]byte(`{"lastModified":"`+stamp+`"}`), &a); err == nil {
+			t.Errorf("accepted lastModified %s", stamp)
 		}
 	}
 }
