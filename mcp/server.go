@@ -1804,7 +1804,14 @@ func (ss *ServerSession) notifyListens(ctx context.Context, method string, ids [
 // notification on the listen stream represented by this session, indicating
 // the subscription filter the server accepted (SEP-2575).
 func (ss *ServerSession) notifySubscriptionAcked(ctx context.Context, params *SubscriptionsAcknowledgedParams) error {
-	return handleNotify(ctx, notificationSubscriptionsAck, newServerRequest(ss, orZero[Params](params)))
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// A peer can cancel the listen after reading the acknowledgement but
+	// before Write returns. Interrupting that frame closes the shared stream.
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), notifyTimeout)
+	defer cancel()
+	return handleNotify(writeCtx, notificationSubscriptionsAck, newServerRequest(ss, orZero[Params](params)))
 }
 
 func newServerRequest[P Params](ss *ServerSession, params P) *ServerRequest[P] {

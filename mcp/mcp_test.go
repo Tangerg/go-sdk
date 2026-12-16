@@ -3943,16 +3943,40 @@ func waitSubListenEvent(t *testing.T, events chan subListenEvent, kind string) s
 	}
 }
 
+// The peer can read a complete frame before the stream's Write returns.
+type heldAck struct {
+	io.ReadWriteCloser
+	held    chan<- struct{}
+	release <-chan struct{}
+}
+
+func (h heldAck) Write(data []byte) (int, error) {
+	n, err := h.ReadWriteCloser.Write(data)
+	if err == nil && bytes.Contains(data, []byte(notificationSubscriptionsAck)) && bytes.Contains(data, []byte("file:///r1")) {
+		close(h.held)
+		<-h.release
+	}
+	return n, err
+}
+
 // TestSubscriptionsListen_TeardownKeepsOtherListens verifies that unwinding
 // one listen leaves the other listens on the same session registered.
 // Unsubscribe tears down the listen that Subscribe opened for the resource;
 // the auto-listen opened by Connect must keep delivering list-changed
 // notifications.
 func TestSubscriptionsListen_TeardownKeepsOtherListens(t *testing.T) {
+	synctest.Test(t, testTeardownKeepsOtherListens)
+}
+
+func testTeardownKeepsOtherListens(t *testing.T) {
 	events := make(chan subListenEvent, 16)
 	server := newSubListenSubscribeServer()
 
 	ct, st := NewInMemoryTransports()
+	release := make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	held := make(chan struct{})
+	st.rwc = heldAck{st.rwc, held, release}
 	ss, err := server.Connect(context.Background(), st, nil)
 	if err != nil {
 		t.Fatalf("server connect: %v", err)
@@ -3967,6 +3991,7 @@ func TestSubscriptionsListen_TeardownKeepsOtherListens(t *testing.T) {
 		t.Fatalf("client connect: %v", err)
 	}
 	defer cs.Close()
+	defer resume()
 
 	autoListen := waitSubListenEvent(t, events, "ack")
 
@@ -3981,6 +4006,14 @@ func TestSubscriptionsListen_TeardownKeepsOtherListens(t *testing.T) {
 	if err := cs.Unsubscribe(ctx, &UnsubscribeParams{URI: "file:///r1"}); err != nil {
 		t.Fatalf("Unsubscribe: %v", err)
 	}
+	// Deliver cancellation while the resource acknowledgement is still in Write.
+	synctest.Wait()
+	select {
+	case <-held:
+	default:
+		t.Fatal("resource acknowledgement was not held")
+	}
+	resume()
 	// Wait for the server to unwind that listen, observed through a registry
 	// the auto-listen does not appear in.
 	waitUntil(t, 5*time.Second, "resource listen to unwind", func() bool {
