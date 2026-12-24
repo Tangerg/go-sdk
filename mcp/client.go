@@ -342,7 +342,7 @@ func (c *Client) Connect(ctx context.Context, t Transport, opts *ClientSessionOp
 		for range 2 {
 			discRes, err := c.discover(discoverCtx, cs)
 			if err == nil {
-				cs.initialize(discRes)
+				cs.setInitializeResult(discRes)
 				subscribeParams := &SubscriptionsListenParams{
 					Notifications: &NotificationSubscriptions{},
 				}
@@ -415,7 +415,7 @@ func (c *Client) Connect(ctx context.Context, t Transport, opts *ClientSessionOp
 		_ = cs.Close()
 		return nil, unsupportedProtocolVersionError{res.ProtocolVersion}
 	}
-	cs.initialize(res)
+	cs.setInitializeResult(res)
 	req2 := &initializedClientRequest{Session: cs, Params: &InitializedParams{}}
 	if err := handleNotify(ctx, notificationInitialized, req2); err != nil {
 		_ = cs.Close()
@@ -540,14 +540,14 @@ type clientSessionState struct {
 	InitializeResult *InitializeResult
 }
 
-func (cs *ClientSession) initialize(result *InitializeResult) {
+func (cs *ClientSession) setInitializeResult(res *InitializeResult) {
 	cs.stateMu.Lock()
-	cs.state.InitializeResult = result
+	cs.state.InitializeResult = res
 	state := cs.state
 	cs.stateMu.Unlock()
-	notifyProtocolVersion(cs.mcpConn, result.ProtocolVersion)
-	if connection, ok := cs.mcpConn.(clientConnection); ok {
-		connection.clientSessionUpdated(state)
+	notifyProtocolVersion(cs.mcpConn, res.ProtocolVersion)
+	if c, ok := unwrapConn[clientConnection](cs.mcpConn); ok {
+		c.clientSessionUpdated(state)
 	}
 }
 

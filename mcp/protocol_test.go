@@ -7,6 +7,7 @@ package mcp
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -603,6 +604,14 @@ func TestToolResultContent_MarshalJSON(t *testing.T) {
 				Content:   []Content{&TextContent{Text: "42"}},
 			},
 			want: `{"type":"tool_result","toolUseId":"tool_123","content":[{"type":"text","text":"42"}]}`,
+		},
+		{
+			name: "resource link with an empty name",
+			content: &ToolResultContent{
+				ToolUseID: "tool_123",
+				Content:   []Content{&ResourceLink{URI: "file:///reports/q3.pdf"}},
+			},
+			want: `{"type":"tool_result","toolUseId":"tool_123","content":[{"type":"resource_link","uri":"file:///reports/q3.pdf","name":""}]}`,
 		},
 		{
 			name: "tool result with error",
@@ -1449,7 +1458,7 @@ func TestMultiRoundTripResultsRejectMalformedRepliesAtomically(t *testing.T) {
 		`{"messages":[{"content":{"type":"text","text":"x"}}]}`,
 		`{"messages":[{"role":"system","content":{"type":"text","text":"x"}}]}`,
 		`{"messages":[],"description":null}`, `{"messages":[],"_meta":null}`,
-		`{"messages":[],"requestState":""}`, `{"messages":[],"inputRequests":{}}`,
+		`{"messages":[],"requestState":"again"}`, `{"messages":[],"inputRequests":{"r1":{"method":"roots/list"}}}`,
 		`{"resultType":"input_required","messages":[{"role":"user","content":{"type":"text","text":"done"}}]}`,
 	} {
 		result := GetPromptResult{Description: "original"}
@@ -1466,6 +1475,22 @@ func TestMultiRoundTripResultsRejectMalformedRepliesAtomically(t *testing.T) {
 		result := ReadResourceResult{Cacheable: Cacheable{TTLMs: 73}}
 		if err := json.Unmarshal([]byte(raw), &result); err == nil || result.TTLMs != 73 {
 			t.Errorf("admitted resource or replaced receiver for %s: %v", raw, err)
+		}
+	}
+}
+
+func TestCompletedResultMayCarryEmptyInputMembers(t *testing.T) {
+	for _, result := range []multiRoundTripResponse{&CallToolResult{}, &GetPromptResult{}, &ReadResourceResult{}} {
+		if err := json.Unmarshal([]byte(`{"resultType":"complete","content":[],"messages":[],"contents":[],"inputRequests":{},"requestState":""}`), result); err != nil {
+			t.Fatalf("%T: %v", result, err)
+		}
+		if result.NeedsInput() {
+			t.Errorf("%T: a completed result needs input", result)
+		}
+		// A server that forwards the result must not turn it into a request.
+		data, err := json.Marshal(result)
+		if err != nil || !strings.Contains(string(data), `"resultType":"complete"`) || strings.Contains(string(data), "inputRequests") {
+			t.Errorf("%T forwarded as %s, %v", result, data, err)
 		}
 	}
 }

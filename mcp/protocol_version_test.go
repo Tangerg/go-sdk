@@ -9,6 +9,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -36,19 +38,13 @@ type versionProjectionConnection struct {
 	versions chan string
 }
 
+func (c *versionProjectionConnection) Unwrap() Connection { return c.Connection }
+
 func (c *versionProjectionConnection) ProtocolVersionNegotiated(version string) {
 	if c.versions != nil {
 		c.versions <- version
 	}
-	if receiver, ok := c.Connection.(ProtocolVersionReceiver); ok {
-		receiver.ProtocolVersionNegotiated(version)
-	}
-}
-
-func (c *versionProjectionConnection) DropResponse(id jsonrpc.ID) {
-	if dropper, ok := c.Connection.(jsonrpc2.ResponseDropper); ok {
-		dropper.DropResponse(id)
-	}
+	notifyProtocolVersion(c.Connection, version)
 }
 
 // On 2026-07-28 the client rejects every standalone server request before
@@ -157,6 +153,36 @@ func TestServerProjectsItsNegotiatedVersionOnlyOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+// A restored session negotiates nothing, so its connection learns the version
+// from the state the session starts with.
+func TestRestoredSessionProjectsItsNegotiatedVersion(t *testing.T) {
+	for version, want := range map[string]int{
+		protocolVersion20250326: http.StatusOK,
+		protocolVersion20251125: http.StatusBadRequest,
+	} {
+		t.Run(version, func(t *testing.T) {
+			transport := &StreamableServerTransport{SessionID: "restored"}
+			session, err := NewServer(testImpl, nil).Connect(t.Context(), transport, &ServerSessionOptions{State: &ServerSessionState{
+				InitializeParams:          &InitializeParams{ProtocolVersion: version},
+				InitializedParams:         &InitializedParams{},
+				NegotiatedProtocolVersion: version,
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer session.Close()
+			request := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","id":2,"method":"ping"}]`))
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("Accept", "application/json, text/event-stream")
+			recorder := httptest.NewRecorder()
+			transport.ServeHTTP(recorder, request)
+			if recorder.Code != want {
+				t.Fatalf("a batch without a version header got status %d, want %d: %s", recorder.Code, want, recorder.Body)
+			}
+		})
+	}
 }
 
 type panickingVersionProjection struct{ Connection }

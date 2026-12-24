@@ -91,12 +91,12 @@ func TestIncomingNotificationsReleaseOnlyAfterHandlerExit(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			transport := newCapacityTransport()
 			defer transport.Close()
-			started := make(chan struct{})
+			started := make(chan string, 3)
 			conn := NewConnection(context.Background(), ConnectionConfig{
 				MaxIncomingRequests: 2, Reader: transport, Writer: transport, Closer: transport,
 				Bind: func(*Connection) Handler {
-					return HandlerFunc(func(ctx context.Context, _ *Request) (any, error) {
-						close(started)
+					return HandlerFunc(func(ctx context.Context, request *Request) (any, error) {
+						started <- request.Method
 						<-ctx.Done()
 						return nil, context.Cause(ctx)
 					})
@@ -119,6 +119,9 @@ func TestIncomingNotificationsReleaseOnlyAfterHandlerExit(t *testing.T) {
 			err := conn.Wait()
 			if overflow != errors.Is(err, ErrIncomingCapacity) || !overflow && err != nil {
 				t.Errorf("overflow=%t: %v", overflow, err)
+			}
+			if len(started) != 1 || <-started != "queued-notification" {
+				t.Errorf("overflow=%t: the admitted notification was not delivered alone", overflow)
 			}
 			assertIncomingIdle(t, conn)
 		})

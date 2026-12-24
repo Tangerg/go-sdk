@@ -397,12 +397,16 @@ func toolForErr[In, Out any](t *Tool, h ToolHandlerFor[In, Out], cache *SchemaCa
 	tt := *t
 
 	// Special handling for an "any" input: treat as an empty object.
+	inputCache := cache
 	if reflect.TypeFor[In]() == reflect.TypeFor[any]() && t.InputSchema == nil {
 		tt.InputSchema = &jsonschema.Schema{Type: "object"}
+		// This schema is a new pointer on every call, so caching it by
+		// pointer would add a cache entry per AddTool call that is never hit.
+		inputCache = nil
 	}
 
 	var inputResolved *jsonschema.Resolved
-	if _, err := setSchema[In](&tt.InputSchema, &inputResolved, cache); err != nil {
+	if _, err := setSchema[In](&tt.InputSchema, &inputResolved, inputCache); err != nil {
 		return nil, nil, fmt.Errorf("input schema: %w", err)
 	}
 
@@ -1561,8 +1565,11 @@ func (s *Server) disconnect(cc *ServerSession) {
 		return cc2 == cc
 	})
 
-	for _, subscribedSessions := range s.resourceSubscriptions {
+	for uri, subscribedSessions := range s.resourceSubscriptions {
 		delete(subscribedSessions, cc)
+		if len(subscribedSessions) == 0 {
+			delete(s.resourceSubscriptions, uri)
+		}
 	}
 	delete(s.toolChangeSubscriptions, cc)
 	delete(s.promptChangeSubscriptions, cc)
@@ -1850,21 +1857,16 @@ type ServerSession struct {
 	// via jsonrpc2.Connection.Cancel to avoid deadlocking on the jsonrpc2
 	// drain. See modelcontextprotocol/go-sdk#1160.
 	listenIDs []jsonrpc.ID
+	closing   bool
 }
 
 func (ss *ServerSession) updateState(mut func(*ServerSessionState)) {
-	state := func() ServerSessionState {
-		ss.mu.Lock()
-		defer ss.mu.Unlock()
-		previousVersion := ss.state.NegotiatedProtocolVersion
-		mut(&ss.state)
-		if ss.state.NegotiatedProtocolVersion != previousVersion {
-			notifyProtocolVersion(ss.mcpConn, ss.state.NegotiatedProtocolVersion)
-		}
-		return ss.state
-	}()
-	if c, ok := ss.mcpConn.(serverConnection); ok {
-		c.serverSessionUpdated(state)
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	previousVersion := ss.state.NegotiatedProtocolVersion
+	mut(&ss.state)
+	if ss.state.NegotiatedProtocolVersion != previousVersion {
+		notifyProtocolVersion(ss.mcpConn, ss.state.NegotiatedProtocolVersion)
 	}
 }
 
@@ -2344,6 +2346,10 @@ func (ss *ServerSession) handle(ctx context.Context, req *jsonrpc.Request) (any,
 	// avoid deadlocking on the jsonrpc2 drain.
 	if req.Method == methodSubscriptionsListen {
 		ss.mu.Lock()
+		if ss.closing {
+			ss.mu.Unlock()
+			return nil, jsonrpc2.ErrConnClosing
+		}
 		ss.listenIDs = append(ss.listenIDs, req.ID)
 		ss.mu.Unlock()
 		// The listen completes when the handler returns (peer cancellation,
@@ -2513,6 +2519,7 @@ func (ss *ServerSession) Close() error {
 	// on ctx.Done and would deadlock conn.Close (which waits for in-flight
 	// requests to drain).
 	ss.mu.Lock()
+	ss.closing = true
 	ids := ss.listenIDs
 	ss.listenIDs = nil
 	ss.mu.Unlock()

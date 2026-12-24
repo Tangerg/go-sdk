@@ -95,6 +95,8 @@ func clientMultiRoundTripMiddleware() Middleware {
 				if !ok {
 					return res, nil
 				}
+				// A complete result may include an empty inputRequests map,
+				// and an input-required result may carry only requestState.
 				if !mrtrResult.NeedsInput() {
 					if r, ok := res.(retriedResult); ok && retries > 1 && !res.isNil() {
 						r.markRetried()
@@ -224,6 +226,11 @@ func fulfillServerInputRequest(ctx context.Context, ss *ServerSession, ir InputR
 func createMessageParamsToWithTools(p *CreateMessageParams) *CreateMessageWithToolsParams {
 	var msgs []*SamplingMessageV2
 	for _, m := range p.Messages {
+		if m == nil {
+			// Keep the nil so the client rejects it as invalid params.
+			msgs = append(msgs, nil)
+			continue
+		}
 		msgs = append(msgs, &SamplingMessageV2{Content: []Content{m.Content}, Role: m.Role})
 	}
 	return &CreateMessageWithToolsParams{

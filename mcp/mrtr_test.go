@@ -427,6 +427,34 @@ type rawJSONResult struct {
 
 func (r *rawJSONResult) MarshalJSON() ([]byte, error) { return []byte(r.raw), nil }
 
+func TestMultiRoundTrip_AutoRetry_CompleteWithInputRequests(t *testing.T) {
+	var calls atomic.Int32
+	srv := NewServer(testImpl, nil)
+	srv.AddReceivingMiddleware(func(next MethodHandler) MethodHandler {
+		return func(ctx context.Context, method string, req Request) (Result, error) {
+			if method != methodCallTool {
+				return next(ctx, method, req)
+			}
+			if calls.Add(1) == 1 {
+				return &rawJSONResult{raw: `{"resultType":"complete","content":[{"type":"text","text":"done"}],"inputRequests":{}}`}, nil
+			}
+			return &rawJSONResult{raw: `{"resultType":"complete","content":[]}`}, nil
+		}
+	})
+
+	cs := mustConnect(t, srv, nil)
+	res, err := cs.CallTool(t.Context(), &CallToolParams{Name: "act"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Errorf("tools/call requests = %d, want 1", got)
+	}
+	if diff := cmp.Diff([]Content{&TextContent{Text: "done"}}, res.Content); diff != "" {
+		t.Errorf("CallTool content mismatch (-want +got):\n%s", diff)
+	}
+}
+
 // TestMultiRoundTrip_AutoRetry_RequestStateOnly verifies that the client
 // retries an input-required result that carries a requestState but no
 // inputRequests, echoing the state, instead of returning it as the final
@@ -1809,14 +1837,13 @@ func TestMultiRoundTrip_ReadResource_ManualRetryBypassesCache(t *testing.T) {
 
 func TestClientRejectsContradictoryMultiRoundTripResults(t *testing.T) {
 	for _, payload := range []string{
-		`{"content":[],"requestState":""}`,
 		`{"resultType":"input_required","isError":true,"requestState":"retry"}`,
 		`{"resultType":"input_required","structuredContent":null,"inputRequests":{}}`,
 		`{"content":[],"requestState":"pending"}`,
-		`{"content":[],"inputRequests":{}}`,
+		`{"content":[],"inputRequests":{"r1":{"method":"roots/list"}}}`,
 		`{"resultType":"complete","content":[],"requestState":"pending"}`,
-		`{"resultType":"complete","content":[],"inputRequests":{}}`,
-		`{"isError":true,"content":[],"inputRequests":{}}`,
+		`{"resultType":"complete","content":[],"inputRequests":{"r1":{"method":"roots/list"}}}`,
+		`{"isError":true,"content":[],"inputRequests":{"r1":{"method":"roots/list"}}}`,
 		`{"resultType":"input_required","inputRequests":{},"content":[{"type":"text","text":"done"}]}`,
 	} {
 		for _, disabled := range []bool{false, true} {

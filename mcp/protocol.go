@@ -12,6 +12,7 @@ import (
 	"math/big"
 
 	internaljson "github.com/Tangerg/go-sdk/internal/json"
+	"github.com/Tangerg/go-sdk/internal/jsonrpc2"
 	validation "github.com/santhosh-tekuri/jsonschema/v6"
 )
 
@@ -86,8 +87,8 @@ func wireResultType(result multiRoundTripResponse, kind resultType) (resultType,
 	return kind, nil
 }
 
-// Check presence before a zero value can erase a conflicting state. A client
-// may automatically repeat the request as soon as this result is decoded.
+// An empty map or state on a completed result asks for nothing, so the result
+// is complete. A real request there contradicts the completion.
 func decodeResult(data []byte, kind *resultType, meta *Meta, requests *InputRequestMap, state *string) memberDecoder {
 	var d memberDecoder
 	if d.err = internaljson.Unmarshal(data, &d.fields); d.err != nil {
@@ -95,12 +96,15 @@ func decodeResult(data []byte, kind *resultType, meta *Meta, requests *InputRequ
 	}
 	d.optional("resultType", kind)
 	d.optional("_meta", meta)
-	if *kind == resultTypeInputRequired {
-		d.optional("inputRequests", requests)
-		d.optional("requestState", state)
-	} else if d.err == nil && (d.fields["inputRequests"] != nil || d.fields["requestState"] != nil) {
+	d.optional("inputRequests", requests)
+	d.optional("requestState", state)
+	if d.err != nil || *kind == resultTypeInputRequired {
+		return d
+	}
+	if len(*requests) > 0 || *state != "" {
 		d.err = errors.New("completed result requests more input")
 	}
+	*requests = nil
 	return d
 }
 
@@ -904,6 +908,9 @@ func (x *CreateMessageWithToolsParams) SetProgressToken(t any) { setProgressToke
 func (p *CreateMessageWithToolsParams) toBase() (*CreateMessageParams, error) {
 	var msgs []*SamplingMessage
 	for _, m := range p.Messages {
+		if m == nil {
+			return nil, fmt.Errorf("%w: null message in sampling request", jsonrpc2.ErrInvalidParams)
+		}
 		if len(m.Content) > 1 {
 			return nil, fmt.Errorf("message has %d content blocks; use CreateMessageWithToolsHandler to support multiple content", len(m.Content))
 		}
