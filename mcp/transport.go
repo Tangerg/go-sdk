@@ -336,9 +336,10 @@ type unsentRequest struct{ cause error }
 func (e *unsentRequest) Error() string { return e.cause.Error() }
 func (e *unsentRequest) Unwrap() error { return e.cause }
 
-// RequestNotSent reports whether the transport refused the request before
-// writing any of it. Pass the error returned directly by the session method.
-// Wrapped, joined or retried failures may describe another request.
+// RequestNotSent reports whether err proves that nothing of the request was
+// written, for example because its connection had already closed. Pass the error
+// returned directly by the session method. Wrapped, joined or retried failures
+// may describe another request.
 func RequestNotSent(err error) bool {
 	_, ok := err.(*unsentRequest)
 	return ok
@@ -347,17 +348,19 @@ func RequestNotSent(err error) bool {
 // call executes and awaits a jsonrpc2 call on the given connection,
 // translating errors into the mcp domain.
 func call(ctx context.Context, conn *jsonrpc2.Connection, method string, params Params, result Result) error {
-	// The "%w"s in this function expose jsonrpc.Error as part of the API.
 	call := conn.Call(ctx, method, params)
 	if rejected := call.Rejection(); rejected != nil {
 		// Cancelling a refused request would repeat the same authorization work.
 		if cause := ctx.Err(); cause != nil {
+			if errors.Is(rejected, jsonrpc2.ErrConnClosing) {
+				return cause
+			}
 			if !errors.Is(rejected, cause) {
 				rejected = errors.Join(cause, rejected)
 			}
 			return fmt.Errorf("calling %q: %w", method, rejected)
 		}
-		return &unsentRequest{cause: fmt.Errorf("calling %q: %w", method, rejected)}
+		return &unsentRequest{cause: callError(method, rejected)}
 	}
 	err := call.Await(ctx, result)
 	switch {
@@ -390,15 +393,21 @@ func call(ctx context.Context, conn *jsonrpc2.Connection, method string, params 
 			})
 		}()
 		return ctx.Err()
-	case errors.Is(err, jsonrpc2.ErrConnClosing):
-		if cause := withoutClosingErrors(err); cause != nil {
-			return fmt.Errorf("%w: calling %q: %w", ErrConnectionClosed, method, cause)
-		}
-		return fmt.Errorf("%w: calling %q", ErrConnectionClosed, method)
-	case err != nil:
+	default:
+		return callError(method, err)
+	}
+}
+
+// callError translates the error of a call into the mcp domain. Its "%w"s
+// expose jsonrpc.Error as part of the API.
+func callError(method string, err error) error {
+	if !errors.Is(err, jsonrpc2.ErrConnClosing) {
 		return fmt.Errorf("calling %q: %w", method, err)
 	}
-	return nil
+	if cause := withoutClosingErrors(err); cause != nil {
+		return fmt.Errorf("%w: calling %q: %w", ErrConnectionClosed, method, cause)
+	}
+	return fmt.Errorf("%w: calling %q", ErrConnectionClosed, method)
 }
 
 // withoutClosingErrors returns err with jsonrpc2.ErrConnClosing removed from

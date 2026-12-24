@@ -152,6 +152,93 @@ type readerFunc func(context.Context) (Message, error)
 
 func (f readerFunc) Read(ctx context.Context) (Message, error) { return f(ctx) }
 
+type writerFunc func(context.Context, Message) error
+
+func (f writerFunc) Write(ctx context.Context, msg Message) error { return f(ctx, msg) }
+
+func TestRejection(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		params any
+		write  error
+		closed bool
+		want   bool
+	}{
+		{name: "written"},
+		{name: "write failed", write: io.ErrShortWrite},
+		{name: "write refused", write: fmt.Errorf("too large: %w", ErrRejected), want: true},
+		{name: "refused after a request was sent", write: &MessageError{Err: ErrRejected}},
+		{name: "parameters not encodable", params: math.Inf(1), want: true},
+		{name: "connection closed", closed: true, want: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			in := &chanReader{msgs: make(chan Message)}
+			defer in.Close()
+			conn := NewConnection(context.Background(), ConnectionConfig{
+				Reader: in,
+				Writer: writerFunc(func(context.Context, Message) error { return test.write }),
+				Closer: in,
+				Bind: func(*Connection) Handler {
+					return HandlerFunc(func(context.Context, *Request) (any, error) {
+						return nil, ErrNotHandled
+					})
+				},
+			})
+			if test.closed {
+				conn.Close()
+			}
+			if err := conn.Call(context.Background(), "test", test.params).Rejection(); (err != nil) != test.want {
+				t.Errorf("Rejection() = %v, want an error: %t", err, test.want)
+			}
+		})
+	}
+}
+
+// TestRejectionWhileConnectionFails verifies that a call that races with the
+// failure of its connection reports a rejection exactly if the writer never got
+// its request.
+func TestRejectionWhileConnectionFails(t *testing.T) {
+	for range 100 {
+		failed := make(chan struct{})
+		var written sync.Map
+		conn := NewConnection(context.Background(), ConnectionConfig{
+			Reader: readerFunc(func(context.Context) (Message, error) {
+				<-failed
+				return nil, io.EOF
+			}),
+			Writer: writerFunc(func(_ context.Context, msg Message) error {
+				written.Store(msg.(*Request).ID, true)
+				return nil
+			}),
+			Closer: nopCloser{},
+			Bind: func(*Connection) Handler {
+				return HandlerFunc(func(context.Context, *Request) (any, error) {
+					return nil, ErrNotHandled
+				})
+			},
+		})
+		var callers sync.WaitGroup
+		for range 8 {
+			callers.Go(func() {
+				for {
+					call := conn.Call(context.Background(), "test", nil)
+					_, sent := written.Load(call.ID())
+					rejected := call.Rejection()
+					if sent == (rejected != nil) {
+						t.Errorf("sent = %t, Rejection() = %v", sent, rejected)
+					}
+					if !sent {
+						return
+					}
+				}
+			})
+		}
+		close(failed)
+		callers.Wait()
+		conn.Close()
+	}
+}
+
 // TestCancelFromPeer verifies that CancelFromPeer tells a [ResponseDropper]
 // writer about the call before the handler's context is cancelled, that a
 // local Cancel and a cancellation arriving after the response do not, and that

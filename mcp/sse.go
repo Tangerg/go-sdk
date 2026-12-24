@@ -580,7 +580,7 @@ func (c *sseClientConn) Write(ctx context.Context, msg jsonrpc.Message) error {
 		return err
 	}
 	if c.isDone() {
-		return io.EOF
+		return fmt.Errorf("%w: %w", jsonrpc2.ErrRejected, io.EOF)
 	}
 	req, err := http.NewRequestWithContext(ctx, "POST", c.msgEndpoint.String(), bytes.NewReader(data))
 	if err != nil {

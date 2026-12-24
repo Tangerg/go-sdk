@@ -7,6 +7,7 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -18,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Tangerg/go-sdk/internal/jsonrpc2"
 	"github.com/Tangerg/go-sdk/jsonrpc"
 	"github.com/google/go-cmp/cmp"
 )
@@ -598,6 +600,23 @@ func TestSSEClientConnectContextCanceled(t *testing.T) {
 	defer pingCancel()
 	if err := cs.Ping(pingCtx, nil); err != nil {
 		t.Errorf("Ping after canceling Connect context failed: %v", err)
+	}
+}
+
+func TestSSEClientWriteAfterClose(t *testing.T) {
+	server := NewServer(testImpl, nil)
+	httpServer := httptest.NewServer(NewSSEHandler(func(*http.Request) *Server { return server }, nil))
+	defer httpServer.Close()
+	conn, err := (&SSEClientTransport{Endpoint: httpServer.URL}).Connect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	req := &jsonrpc.Request{ID: jsonrpc2.Int64ID(1), Method: "ping"}
+	if err := conn.Write(t.Context(), req); !errors.Is(err, io.EOF) || !errors.Is(err, jsonrpc.ErrRejected) {
+		t.Errorf("Write() = %v, want a rejection wrapping %v", err, io.EOF)
 	}
 }
 

@@ -84,10 +84,13 @@ func TestStdioCallInterruptedByPeerExit(t *testing.T) {
 	}
 	defer cs.Close()
 
-	for _, name := range []string{"interrupted call", "next call"} {
+	for i, name := range []string{"interrupted call", "next call"} {
 		_, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "exit"})
 		if ctx.Err() != nil {
 			t.Fatalf("%s returned after context cancellation: %v", name, err)
+		}
+		if notSent := mcp.RequestNotSent(err); notSent != (i > 0) {
+			t.Errorf("%s: RequestNotSent(%v) = %t", name, err, notSent)
 		}
 		for _, want := range []error{mcp.ErrConnectionClosed, io.EOF} {
 			if !errors.Is(err, want) {

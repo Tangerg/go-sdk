@@ -2570,6 +2570,14 @@ func TestStreamableWriteEvidence(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("server never received the request")
 	}
+	lost := errors.New("stream lost")
+	conn.(*streamableClientConn).failConnection(lost)
+	if err := conn.Write(ctx, req); !errors.Is(err, lost) || !errors.Is(err, jsonrpc.ErrRejected) {
+		t.Fatalf("after the connection failed: %v", err)
+	}
+	if len(received) != 0 {
+		t.Fatal("sent on a failed connection")
+	}
 }
 
 func TestRejectedDiscoveryDoesNotSendAnotherRequest(t *testing.T) {

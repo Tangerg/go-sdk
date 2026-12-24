@@ -689,6 +689,27 @@ func TestMultiRoundTrip_UnsupportedRetryParamsType(t *testing.T) {
 	}
 }
 
+// TestMultiRoundTrip_LaterRoundNotSent verifies that a call whose first round
+// reached the server is not reported as unsent when a later round is refused.
+func TestMultiRoundTrip_LaterRoundNotSent(t *testing.T) {
+	var calls atomic.Int32
+	srv := NewServer(testImpl, nil)
+	AddTool(srv, &Tool{Name: "act"}, func(context.Context, *CallToolRequest, struct{}) (*CallToolResult, any, error) {
+		calls.Add(1)
+		return &CallToolResult{InputRequests: InputRequestMap{"confirm": &ElicitParams{Message: "Deploy?"}}}, nil, nil
+	})
+	cs := mustConnect(t, srv, &ClientOptions{
+		ElicitationHandler: func(_ context.Context, req *ElicitRequest) (*ElicitResult, error) {
+			_ = req.Session.Close()
+			return &ElicitResult{Action: "accept"}, nil
+		},
+	})
+	_, err := cs.CallTool(t.Context(), &CallToolParams{Name: "act"})
+	if !errors.Is(err, ErrConnectionClosed) || RequestNotSent(err) || calls.Load() != 1 {
+		t.Errorf("CallTool() after %d calls: error = %v, RequestNotSent = %t", calls.Load(), err, RequestNotSent(err))
+	}
+}
+
 func TestMultiRoundTrip_MaxRetries(t *testing.T) {
 	testCases := []struct {
 		name        string

@@ -321,7 +321,8 @@ func (c *Connection) Notify(ctx context.Context, method string, params any) (err
 		return fmt.Errorf("marshaling notify parameters: %v", err)
 	}
 
-	return c.write(ctx, notify)
+	_, err = c.write(ctx, notify)
+	return err
 }
 
 // Call invokes the target method and returns an object that can be used to await the response.
@@ -343,7 +344,8 @@ func (c *Connection) Call(ctx context.Context, method string, params any) *Async
 
 	call, err := NewCall(ac.id, method, params)
 	if err != nil {
-		ac.retire(&Response{ID: id, Error: fmt.Errorf("marshaling call parameters: %w", err)})
+		ac.rejection = fmt.Errorf("marshaling call parameters: %w", err)
+		ac.retire(&Response{ID: id, Error: ac.rejection})
 		return ac
 	}
 
@@ -358,11 +360,15 @@ func (c *Connection) Call(ctx context.Context, method string, params any) *Async
 		s.outgoingCalls[ac.id] = ac
 	})
 	if err != nil {
+		ac.rejection = err
 		ac.retire(&Response{ID: id, Error: err})
 		return ac
 	}
 
-	if err := c.write(ctx, call); err != nil {
+	if rejected, err := c.write(ctx, call); err != nil {
+		if rejected {
+			ac.rejection = err
+		}
 		// Sending failed. We will never get a response, so deliver a fake one if it
 		// wasn't already retired by the connection breaking.
 		c.Retire(ac, err)
@@ -429,24 +435,19 @@ type AsyncCall struct {
 	id       ID
 	ready    chan struct{} // closed after response has been set
 	response *Response
+
+	// Set before Call returns. The response cannot stand in for it: its error may
+	// come from the reader, or wrap the rejection of an earlier message.
+	rejection error
 }
 
 // ID used for this call.
 // This can be used to cancel the call if needed.
 func (ac *AsyncCall) ID() ID { return ac.id }
 
-// Rejection reports a transport refusal already known when Call returned.
-// When both signals are ready, Await may select ctx.Done instead.
-func (ac *AsyncCall) Rejection() error {
-	select {
-	case <-ac.ready:
-		if refusal, ok := ac.response.Error.(*writeRejection); ok {
-			return refusal.cause
-		}
-	default:
-	}
-	return nil
-}
+// Rejection returns the error of a call that ended before any of its request
+// was written, or nil. Await may report the end of its context instead.
+func (ac *AsyncCall) Rejection() error { return ac.rejection }
 
 // retire processes the response to the call.
 //
@@ -830,7 +831,7 @@ func (c *Connection) processResult(from any, req *incomingRequest, result any, e
 }
 
 func (c *Connection) writeResponse(req *incomingRequest, resp *Response) error {
-	writeErr := c.write(notDone{req.ctx}, resp)
+	_, writeErr := c.write(notDone{req.ctx}, resp)
 	if writeErr != nil && c.onResponseWriteError != nil {
 		c.onResponseWriteError(req.Request, writeErr)
 	}
@@ -848,17 +849,11 @@ func (c *Connection) finishIncoming(req *incomingRequest) {
 	})
 }
 
-// Only the writer can attest to the current message. A failure delivered
-// by the reader or an earlier call can wrap the same transport sentinel.
-type writeRejection struct{ cause error }
-
-func (e *writeRejection) Error() string { return e.cause.Error() }
-func (e *writeRejection) Unwrap() error { return e.cause }
-
 // write is used by all things that write outgoing messages, including replies.
 // it makes sure that writes are atomic
-func (c *Connection) write(ctx context.Context, msg Message) error {
-	var err error
+//
+// rejected means that nothing of msg was written.
+func (c *Connection) write(ctx context.Context, msg Message) (rejected bool, err error) {
 	// Fail writes immediately if the connection is shutting down.
 	//
 	// Allow outgoing "notifications" forwarded by the Notify method.
@@ -870,18 +865,18 @@ func (c *Connection) write(ctx context.Context, msg Message) error {
 		err = s.shuttingDown(ErrConnClosing)
 	})
 	if err != nil {
-		return err
+		return true, err
 	}
 	err = c.writer.Write(ctx, msg)
 	if err == nil {
-		return nil
+		return false, nil
 	}
 	// MessageError may contain a nested rejection after a request was sent.
 	if _, local := errors.AsType[*MessageError](err); local {
-		return err
+		return false, err
 	}
 	if errors.Is(err, ErrRejected) {
-		return &writeRejection{cause: err}
+		return true, err
 	}
 	if ctx.Err() == nil {
 		// The call to Write failed, and since ctx.Err() is nil we can't attribute
@@ -900,7 +895,7 @@ func (c *Connection) write(ctx context.Context, msg Message) error {
 		})
 	}
 
-	return err
+	return false, err
 }
 
 // internalErrorf reports an internal error. By default it panics, but if

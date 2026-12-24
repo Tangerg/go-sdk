@@ -84,6 +84,11 @@ func clientMultiRoundTripMiddleware() Middleware {
 			for retries := 1; ; retries++ {
 				res, err := next(ctx, method, req)
 				if err != nil {
+					// The first round was sent, so this error must not pass for
+					// the whole call's: see [RequestNotSent].
+					if retries > 1 {
+						err = fmt.Errorf("multi-round-trip: %w", err)
+					}
 					return res, err
 				}
 				mrtrResult, ok := res.(multiRoundTripResponse)

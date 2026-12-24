@@ -84,8 +84,8 @@ func TestCanceledCallOnClosedConnection(t *testing.T) {
 	// Await may select either cancellation or the already-retired call.
 	for range 32 {
 		err := call(ctx, conn, "test", nil, nil)
-		if !errors.Is(err, context.Canceled) || errors.Is(err, ErrConnectionClosed) {
-			t.Fatalf("call() = %v, want context cancellation without ErrConnectionClosed", err)
+		if !errors.Is(err, context.Canceled) || errors.Is(err, ErrConnectionClosed) || errors.Is(err, jsonrpc2.ErrConnClosing) {
+			t.Fatalf("call() = %v, want context cancellation without a closing error", err)
 		}
 	}
 }
@@ -108,11 +108,18 @@ func TestCallConnectionClosed(t *testing.T) {
 				if err := peer.Close(); err != nil {
 					t.Fatal(err)
 				}
-				checkConnectionClosedError(t, <-done, test.causes...)
+				err := <-done
+				checkConnectionClosedError(t, err, test.causes...)
+				if RequestNotSent(err) {
+					t.Errorf("RequestNotSent(%v) = true for a request the peer has read", err)
+				}
 				_ = conn.Wait()
 			}
 			err := call(ctx, conn, "test", nil, nil)
 			checkConnectionClosedError(t, err, test.causes...)
+			if !RequestNotSent(err) {
+				t.Errorf("RequestNotSent(%v) = false on a closed connection", err)
+			}
 			if err != nil && !strings.Contains(err.Error(), `calling "test"`) {
 				t.Errorf("call() = %v, want the method name in the error", err)
 			}

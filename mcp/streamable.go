@@ -2534,7 +2534,7 @@ func (c *streamableClientConn) Read(ctx context.Context) (jsonrpc.Message, error
 // Write implements the [Connection] interface.
 func (c *streamableClientConn) Write(ctx context.Context, msg jsonrpc.Message) error {
 	if err := c.failure(); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", jsonrpc2.ErrRejected, err)
 	}
 
 	var requestSummary string
