@@ -311,6 +311,29 @@ func TestBatchFraming(t *testing.T) {
 	}
 }
 
+func TestIOTransportRejectsWholeBatch(t *testing.T) {
+	const duplicate = `{"jsonrpc":"2.0","id":1,"method":"ping"}`
+	const next = `{"jsonrpc":"2.0","id":2,"method":"ping"}`
+	input := "[" + duplicate + "," + duplicate + "]\n" + next + "\n"
+	tr := &IOTransport{
+		Reader: io.NopCloser(strings.NewReader(input)),
+		Writer: nopCloserWriter{io.Discard},
+	}
+	conn, err := tr.Connect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if msg, err := conn.Read(t.Context()); err == nil || msg != nil {
+		t.Fatalf("Read duplicate batch = %v, %v", msg, err)
+	}
+	msg, err := conn.Read(t.Context())
+	req, ok := msg.(*jsonrpc.Request)
+	if err != nil || !ok || req.ID.Raw() != int64(2) {
+		t.Fatalf("Read after rejected batch = %v, %v, want next frame (id 2)", msg, err)
+	}
+}
+
 func TestIOConnRead(t *testing.T) {
 	tests := []struct {
 		name  string

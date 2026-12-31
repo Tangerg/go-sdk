@@ -4012,14 +4012,6 @@ func newProtocolBody(t *testing.T, toolName string, args any) []byte {
 }
 
 func TestEphemeralConnectOpts(t *testing.T) {
-	mkReq := func(body []byte) *http.Request {
-		r := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
-		r.Header.Set("Content-Type", "application/json")
-		return r
-	}
-
-	h := &StreamableHTTPHandler{opts: StreamableHTTPOptions{}}
-
 	oldProtocolBody, err := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      1,
@@ -4071,19 +4063,17 @@ func TestEphemeralConnectOpts(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			req := mkReq(tt.body)
+			frame, err := decodeFrame(tt.body)
+			if err != nil {
+				t.Fatal(err)
+			}
 			var pver string
 			if tt.wantUsesNew {
 				pver = protocolVersion20260728
 			} else {
 				pver = protocolVersion20250326
 			}
-			req.Header.Set(protocolVersionHeader, pver)
-			req = req.WithContext(context.WithValue(req.Context(), protocolVersionContextKey{}, pver))
-			info, err := h.ephemeralConnectOpts(req)
-			if err != nil {
-				t.Fatal(err)
-			}
+			info := ephemeralConnectOpts(pver, frame.messages)
 			if info.usesNewProtocol != tt.wantUsesNew {
 				t.Errorf("usesNewProtocol = %v, want %v", info.usesNewProtocol, tt.wantUsesNew)
 			}
@@ -5030,7 +5020,7 @@ func TestStreamableServerRejectsDuplicateInFlightRequestID(t *testing.T) {
 			"existing": {
 				id:       "existing",
 				logger:   ensureLogger(nil),
-				requests: map[jsonrpc.ID]struct{}{id: {}},
+				requests: map[jsonrpc.ID]int{id: 0},
 			},
 		},
 		requestStreams: map[jsonrpc.ID]string{id: "existing"},
@@ -5047,7 +5037,8 @@ func TestStreamableServerRejectsDuplicateInFlightRequestID(t *testing.T) {
 	httpReq.Header.Set("Accept", "application/json, text/event-stream")
 
 	rec := httptest.NewRecorder()
-	conn.servePOST(rec, httpReq)
+	transport := &StreamableServerTransport{connection: conn}
+	transport.ServeHTTP(rec, httpReq)
 
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want %d; body = %s", rec.Code, http.StatusBadRequest, rec.Body.String())
@@ -5420,8 +5411,11 @@ func TestStreamableHTTPRequestSummaryDoesNotChangeBodyHandling(t *testing.T) {
 	if withObserver.status != http.StatusOK {
 		t.Errorf("status = %d, want %d", withObserver.status, http.StatusOK)
 	}
-	if !withObserver.bodyReplaced {
-		t.Error("stateless pre-read baseline did not replace the routed request body")
+	if withObserver.bodyReplaced {
+		t.Error("stateless request body was replaced")
+	}
+	if withObserver.bytes != len(body) {
+		t.Errorf("read %d bytes, want %d", withObserver.bytes, len(body))
 	}
 }
 
@@ -5493,6 +5487,47 @@ func TestStreamableHTTPRequestSummaryExistingSessionBodyHandling(t *testing.T) {
 	}
 	if withObserver.bodyReplaced {
 		t.Error("existing-session request body was replaced")
+	}
+	if withObserver.bytes != len(pingBody) {
+		t.Errorf("read %d bytes, want %d", withObserver.bytes, len(pingBody))
+	}
+}
+
+func TestStreamableRejectsInvalidFrame(t *testing.T) {
+	server := NewServer(testImpl, nil)
+	handler := NewStreamableHTTPHandler(func(*http.Request) *Server { return server }, &StreamableHTTPOptions{Stateless: true, JSONResponse: true})
+	defer handler.closeAll()
+	const ping = `{"jsonrpc":"2.0","id":1,"method":"ping"}`
+	for _, body := range []string{
+		ping + ping,
+		"[" + ping + "," + ping + "]",
+		"[" + ping + "]" + ping,
+		"[" + ping + "] garbage",
+		"[" + ping + ",]",
+		"[]",
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("POST %s: status = %d, want 400 (body %s)", body, rec.Code, rec.Body)
+		}
+	}
+}
+
+func TestStreamableBodyLimitWithoutSessionID(t *testing.T) {
+	server := NewServer(testImpl, &ServerOptions{GetSessionID: func() string { return "" }})
+	handler := NewStreamableHTTPHandler(func(*http.Request) *Server { return server }, &StreamableHTTPOptions{MaxRequestBodyBytes: 32})
+	defer handler.closeAll()
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413 (body %s)", rec.Code, rec.Body)
 	}
 }
 

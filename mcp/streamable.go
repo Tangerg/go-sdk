@@ -246,7 +246,7 @@ type StreamableHTTPOptions struct {
 	//
 	// The callback is not invoked for requests rejected before this point,
 	// including HTTP, authorization, session-routing, and connection failures,
-	// even if connection setup previously inspected the body. Use HTTP middleware
+	// even if the body was decoded for session setup. Use HTTP middleware
 	// to observe those failures. Use [Server.AddReceivingMiddleware] to observe
 	// dispatched messages; this callback additionally observes decoded messages
 	// that are rejected before dispatch without exposing their parameters.
@@ -463,23 +463,24 @@ func (h *StreamableHTTPHandler) serveStateless(w http.ResponseWriter, req *http.
 		return
 	}
 
-	info, err := h.ephemeralConnectOpts(req)
-	if err != nil {
-		var mbe *http.MaxBytesError
-		if errors.As(err, &mbe) {
-			http.Error(w, fmt.Sprintf("request body exceeds %d bytes", mbe.Limit), http.StatusRequestEntityTooLarge)
-			return
-		}
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	if !validateProtocolVersion(w, protocolVersionFromContext(req.Context()), server, info.callID, h.opts.Stateless) {
+	h.serveEphemeral(w, req, server)
+}
+
+// Stateless requests and sessions with no addressable ID last one POST.
+// Use the same frame to establish the session and deliver its messages.
+func (h *StreamableHTTPHandler) serveEphemeral(w http.ResponseWriter, req *http.Request, server *Server) {
+	frame := readPOST(w, req)
+	if frame == nil {
 		return
 	}
 
-	transport := h.newStreamableServerTransport("", true)
-	transport.shouldPropagateCancellation = info.usesNewProtocol && (info.isSubscriptionsListen || h.opts.PropagateRequestCancellation)
-
+	version := protocolVersionFromContext(req.Context())
+	info := ephemeralConnectOpts(version, frame.messages)
+	if h.opts.Stateless && !validateProtocolVersion(w, version, server, info.callID, true) {
+		return
+	}
+	transport := h.newStreamableServerTransport("")
+	transport.shouldPropagateCancellation = h.opts.Stateless && info.usesNewProtocol && (info.isSubscriptionsListen || h.opts.PropagateRequestCancellation)
 	session, err := connectStreamable(req.Context(), server, transport, info.opts)
 	if err != nil {
 		h.opts.Logger.Error(fmt.Sprintf("failed to connect: %v", err))
@@ -487,8 +488,7 @@ func (h *StreamableHTTPHandler) serveStateless(w http.ResponseWriter, req *http.
 		return
 	}
 	defer session.Close()
-
-	transport.ServeHTTP(w, req)
+	transport.connection.servePOST(w, req, frame)
 }
 
 type ephemeralConnectInfo struct {
@@ -498,46 +498,29 @@ type ephemeralConnectInfo struct {
 	callID                jsonrpc.ID // set when the body is a single call
 }
 
-// ephemeralConnectOpts peeks at the request body to determine connection
-// parameters and whether protocol version >= 2026-07-28 (SEP-2575).
-//
-// For old-protocol requests, default session state is synthesized so that
-// the session's init gate doesn't reject the request.
-//
-// It is used for both stateless servers and stateful servers with no session ID.
-func (h *StreamableHTTPHandler) ephemeralConnectOpts(req *http.Request) (*ephemeralConnectInfo, error) {
-	protocolVersion := protocolVersionFromContext(req.Context())
+// Old clients may omit the handshake on an ephemeral connection.
+func ephemeralConnectOpts(protocolVersion string, msgs []jsonrpc.Message) *ephemeralConnectInfo {
 	if protocolVersion == "" {
 		protocolVersion = protocolVersion20250326
 	}
 
 	var hasInitialize, hasInitialized, usesNewProtocol, isSubscriptionsListen bool
 	var callID jsonrpc.ID
-	body, err := io.ReadAll(req.Body)
-	if err != nil {
-		// Preserve *http.MaxBytesError so serveStateless can respond with 413.
-		return nil, fmt.Errorf("failed to read body: %w", err)
-	}
-	req.Body.Close()
-	req.Body = io.NopCloser(bytes.NewBuffer(body))
-	msgs, _, err := readBatch(body)
-	if err == nil {
-		for _, msg := range msgs {
-			if r, ok := msg.(*jsonrpc.Request); ok {
-				if r.IsCall() && len(msgs) == 1 {
-					callID = r.ID
-				}
-				switch r.Method {
-				case methodInitialize:
-					hasInitialize = true
-				case notificationInitialized:
-					hasInitialized = true
-				case methodSubscriptionsListen:
-					isSubscriptionsListen = true
-				}
-				if protocolVersion >= protocolVersion20260728 {
-					usesNewProtocol = true
-				}
+	for _, msg := range msgs {
+		if r, ok := msg.(*jsonrpc.Request); ok {
+			if r.IsCall() && len(msgs) == 1 {
+				callID = r.ID
+			}
+			switch r.Method {
+			case methodInitialize:
+				hasInitialize = true
+			case notificationInitialized:
+				hasInitialized = true
+			case methodSubscriptionsListen:
+				isSubscriptionsListen = true
+			}
+			if protocolVersion >= protocolVersion20260728 {
+				usesNewProtocol = true
 			}
 		}
 	}
@@ -566,7 +549,7 @@ func (h *StreamableHTTPHandler) ephemeralConnectOpts(req *http.Request) (*epheme
 		usesNewProtocol:       usesNewProtocol,
 		isSubscriptionsListen: isSubscriptionsListen,
 		callID:                callID,
-	}, nil
+	}
 }
 
 func connectStreamable(ctx context.Context, server *Server, transport *StreamableServerTransport, opts *ServerSessionOptions) (*ServerSession, error) {
@@ -579,10 +562,10 @@ func connectStreamable(ctx context.Context, server *Server, transport *Streamabl
 	return s, nil
 }
 
-func (h *StreamableHTTPHandler) newStreamableServerTransport(sessionID string, stateless bool) *StreamableServerTransport {
+func (h *StreamableHTTPHandler) newStreamableServerTransport(sessionID string) *StreamableServerTransport {
 	return &StreamableServerTransport{
 		SessionID:        sessionID,
-		Stateless:        stateless,
+		Stateless:        h.opts.Stateless,
 		EventStore:       h.opts.EventStore,
 		jsonResponse:     h.opts.JSONResponse,
 		streamKeepAlive:  h.opts.StreamKeepAlive,
@@ -714,31 +697,12 @@ func (h *StreamableHTTPHandler) serveStatefulPOST(w http.ResponseWriter, req *ht
 	}
 	sessionID = server.opts.GetSessionID()
 
-	transport := h.newStreamableServerTransport(sessionID, false)
-
-	// Sessions without a session ID (GetSessionID returned "") are ephemeral:
-	// there's no way to address them, so they are closed after the request.
-	// This can happen when ServerOptions.GetSessionID is explicitly set to
-	// return "" to suppress session IDs entirely. It also covers any request
-	// that arrives before a session exists (e.g. initialize or ping) on a
-	// server configured this way.
 	if sessionID == "" {
-		info, err := h.ephemeralConnectOpts(req)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		session, err := connectStreamable(req.Context(), server, transport, info.opts)
-		if err != nil {
-			h.opts.Logger.Error(fmt.Sprintf("failed to connect: %v", err))
-			http.Error(w, "failed connection", http.StatusInternalServerError)
-			return
-		}
-		defer session.Close()
-		transport.ServeHTTP(w, req)
+		h.serveEphemeral(w, req, server)
 		return
 	}
 
+	transport := h.newStreamableServerTransport(sessionID)
 	connectOpts := &ServerSessionOptions{
 		onClose: func() {
 			h.mu.Lock()
@@ -1117,13 +1081,13 @@ type stream struct {
 	// protocolVersion is the protocol version for this stream.
 	protocolVersion string
 
-	// requests is the set of unanswered incoming requests for the stream.
+	// requests maps unanswered calls to their position among the calls in the frame.
 	//
 	// Requests are removed when their response has been received.
 	// In practice, there is only one request, but in the 2025-03-26 version of
 	// the spec and earlier there was a concept of batching, in which POST
 	// payloads could hold multiple requests or responses.
-	requests map[jsonrpc.ID]struct{}
+	requests map[jsonrpc.ID]int
 
 	// isListen reports whether this stream was opened by a
 	// subscriptions/listen request. Listen streams are always SSE, live for
@@ -1381,7 +1345,7 @@ func (s *stream) doneLocked() bool {
 	return len(s.requests) == 0 && s.id != ""
 }
 
-func (c *streamableServerConn) newStream(ctx context.Context, requests map[jsonrpc.ID]struct{}, id string) (*stream, error) {
+func (c *streamableServerConn) newStream(ctx context.Context, requests map[jsonrpc.ID]int, id string) (*stream, error) {
 	if c.eventStore != nil && protocolVersionFromContext(ctx) < protocolVersion20260728 {
 		if err := c.eventStore.Open(ctx, c.sessionID, id); err != nil {
 			return nil, err
@@ -1440,7 +1404,9 @@ func (t *StreamableServerTransport) ServeHTTP(w http.ResponseWriter, req *http.R
 	case http.MethodGet:
 		t.connection.serveGET(w, req)
 	case http.MethodPost:
-		t.connection.servePOST(w, req)
+		if frame := readPOST(w, req); frame != nil {
+			t.connection.servePOST(w, req, frame)
+		}
 	default:
 		// Should not be reached, as this is checked in StreamableHTTPHandler.ServeHTTP.
 		w.Header().Set("Allow", "GET, POST")
@@ -1633,13 +1599,10 @@ func (c *streamableServerConn) acquireStream(ctx context.Context, w http.Respons
 	return s, s.done
 }
 
-// servePOST handles an incoming message, and replies with either an outgoing
-// message stream or single response object, depending on whether the
-// jsonResponse option is set.
-func (c *streamableServerConn) servePOST(w http.ResponseWriter, req *http.Request) {
+func readPOST(w http.ResponseWriter, req *http.Request) *incomingFrame {
 	if len(req.Header.Values(lastEventIDHeader)) > 0 {
 		http.Error(w, "can't send Last-Event-ID for POST request", http.StatusBadRequest)
-		return
+		return nil
 	}
 
 	body, err := io.ReadAll(req.Body)
@@ -1647,24 +1610,31 @@ func (c *streamableServerConn) servePOST(w http.ResponseWriter, req *http.Reques
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
 			http.Error(w, fmt.Sprintf("request body exceeds %d bytes", mbe.Limit), http.StatusRequestEntityTooLarge)
-			return
+			return nil
 		}
 		http.Error(w, "failed to read body", http.StatusBadRequest)
-		return
+		return nil
 	}
 	if len(body) == 0 {
 		http.Error(w, "POST requires a non-empty body", http.StatusBadRequest)
-		return
+		return nil
 	}
 	// TODO(#674): once we've documented the support matrix for 2025-03-26 and
 	// earlier, drop support for batching entirely; that will simplify this
 	// logic.
-	incoming, isBatch, err := readBatch(body)
+	frame, err := decodeFrame(body)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("malformed payload: %v", err), http.StatusBadRequest)
-		return
+		return nil
 	}
-	if c.onRequestSummary != nil && !isBatch && len(incoming) == 1 {
+	return frame
+}
+
+// servePOST handles an incoming message, replying with either an outgoing
+// message stream or a single response object depending on jsonResponse.
+func (c *streamableServerConn) servePOST(w http.ResponseWriter, req *http.Request, frame *incomingFrame) {
+	incoming, isBatch := frame.messages, frame.batch
+	if c.onRequestSummary != nil && !isBatch {
 		c.onRequestSummary(req.Context(), summarizeStreamableHTTPRequest(incoming[0]))
 	}
 
@@ -1675,14 +1645,7 @@ func (c *streamableServerConn) servePOST(w http.ResponseWriter, req *http.Reques
 		return
 	}
 
-	// TODO(rfindley): no tests fail if we reject batch JSON requests entirely.
-	// We need to test this with older protocol versions.
-	// if isBatch && c.jsonResponse {
-	// 	http.Error(w, "server does not support batch requests", http.StatusBadRequest)
-	// 	return
-	// }
-
-	calls := make(map[jsonrpc.ID]struct{})
+	calls := frame.calls
 	var callID jsonrpc.ID
 	tokenInfo := auth.TokenInfoFromContext(req.Context())
 	isInitialize := false
@@ -1813,7 +1776,6 @@ func (c *streamableServerConn) servePOST(w http.ResponseWriter, req *http.Reques
 				Header:    req.Header,
 			}
 			if jreq.IsCall() {
-				calls[jreq.ID] = struct{}{}
 				if !isBatch {
 					callID = jreq.ID
 				}
@@ -1849,7 +1811,7 @@ func (c *streamableServerConn) servePOST(w http.ResponseWriter, req *http.Reques
 	}
 
 	// Validate MCP standard headers (Mcp-Method, Mcp-Name, Mcp-Param-*)
-	if !isBatch && len(incoming) == 1 {
+	if !isBatch {
 		if err := validateMcpHeaders(req.Header, incoming[0], c.toolLookup); err != nil {
 			var id jsonrpc.ID
 			if jreq, ok := incoming[0].(*jsonrpc.Request); ok {

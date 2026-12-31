@@ -5,6 +5,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -727,22 +728,20 @@ func (c *ioConn) ProtocolVersionNegotiated(version string) {
 	c.sessionMu.Unlock()
 }
 
-// addBatch records a msgBatch for an incoming batch payload.
-// It returns an error if batch is malformed, containing previously seen IDs.
-//
-// See [msgBatch] for more.
-func (t *ioConn) addBatch(batch *msgBatch) error {
+// addBatch registers every call before Read publishes any of the messages.
+func (t *ioConn) addBatch(calls map[jsonrpc.ID]int) error {
 	t.batchMu.Lock()
 	defer t.batchMu.Unlock()
-	for id := range batch.unresolved {
+	for id := range calls {
 		if _, ok := t.batches[id]; ok {
 			return fmt.Errorf("%w: batch contains previously seen request %v", jsonrpc2.ErrInvalidRequest, id.Raw())
 		}
 	}
-	for id := range batch.unresolved {
-		if t.batches == nil {
-			t.batches = make(map[jsonrpc2.ID]*msgBatch)
-		}
+	if t.batches == nil {
+		t.batches = make(map[jsonrpc.ID]*msgBatch)
+	}
+	batch := &msgBatch{unresolved: calls, responses: make([]*jsonrpc.Response, len(calls))}
+	for id := range calls {
 		t.batches[id] = batch
 	}
 	return nil
@@ -813,24 +812,28 @@ func (t *ioConn) updateBatch(resp *jsonrpc.Response) ([]*jsonrpc.Response, bool)
 // Therefore, a msgBatch keeps track of outstanding calls and their responses.
 // When there are no unresolved calls, the response payload is sent.
 type msgBatch struct {
-	unresolved map[jsonrpc2.ID]int
+	unresolved map[jsonrpc.ID]int
 	responses  []*jsonrpc.Response
 }
 
 func (t *ioConn) Read(ctx context.Context) (jsonrpc.Message, error) {
-	// As a matter of principle, enforce that reads on a closed context return an
-	// error.
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	default:
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	if len(t.queue) > 0 {
-		next := t.queue[0]
-		t.queue = t.queue[1:]
-		return next, nil
+	if len(t.queue) == 0 {
+		messages, err := t.readFrame(ctx)
+		if err != nil {
+			return nil, err
+		}
+		t.queue = messages
 	}
+	msg := t.queue[0]
+	t.queue[0] = nil
+	t.queue = t.queue[1:]
+	return msg, nil
+}
 
+func (t *ioConn) readFrame(ctx context.Context) ([]jsonrpc.Message, error) {
 	var raw json.RawMessage
 	select {
 	case <-ctx.Done():
@@ -846,67 +849,68 @@ func (t *ioConn) Read(ctx context.Context) (jsonrpc.Message, error) {
 		return nil, io.EOF
 	}
 
-	msgs, batch, err := readBatch(raw)
+	frame, err := decodeFrame(raw)
 	if err != nil {
 		return nil, err
 	}
-	var protocolVersion string
+	if !frame.batch {
+		return frame.messages, nil
+	}
+
 	t.sessionMu.Lock()
-	protocolVersion = t.protocolVersion
+	protocolVersion := t.protocolVersion
 	t.sessionMu.Unlock()
-	if batch && protocolVersion >= protocolVersion20250618 {
+	if protocolVersion >= protocolVersion20250618 {
 		return nil, fmt.Errorf("JSON-RPC batching is not supported in %s and later (request version: %s)", protocolVersion20250618, protocolVersion)
 	}
-
-	t.queue = msgs[1:]
-
-	if batch {
-		var respBatch *msgBatch // track incoming requests in the batch
-		for _, msg := range msgs {
-			if req, ok := msg.(*jsonrpc.Request); ok && req.IsCall() {
-				if respBatch == nil {
-					respBatch = &msgBatch{
-						unresolved: make(map[jsonrpc2.ID]int),
-					}
-				}
-				if _, ok := respBatch.unresolved[req.ID]; ok {
-					return nil, fmt.Errorf("duplicate message ID %q", req.ID)
-				}
-				respBatch.unresolved[req.ID] = len(respBatch.responses)
-				respBatch.responses = append(respBatch.responses, nil)
-			}
-		}
-		if respBatch != nil {
-			// The batch contains one or more incoming requests to track.
-			if err := t.addBatch(respBatch); err != nil {
-				return nil, err
-			}
+	if len(frame.calls) > 0 {
+		if err := t.addBatch(frame.calls); err != nil {
+			return nil, err
 		}
 	}
-	return msgs[0], err
+	return frame.messages, nil
 }
 
-// readBatch reads batch data, which may be either a single JSON-RPC message,
-// or an array of JSON-RPC messages.
-func readBatch(data []byte) (msgs []jsonrpc.Message, isBatch bool, _ error) {
-	// Try to read an array of messages first.
-	var rawBatch []json.RawMessage
-	if err := internaljson.Unmarshal(data, &rawBatch); err == nil {
-		if len(rawBatch) == 0 {
-			return nil, true, fmt.Errorf("empty batch")
+// A one-element array is still a batch. Only calls occupy response slots.
+// The transport takes ownership of calls once it accepts the entire frame.
+type incomingFrame struct {
+	messages []jsonrpc.Message
+	batch    bool
+	calls    map[jsonrpc.ID]int
+}
+
+func decodeFrame(data []byte) (*incomingFrame, error) {
+	data = bytes.TrimLeft(data, " \t\r\n")
+	raw := []json.RawMessage{data}
+	batch := len(data) > 0 && data[0] == '['
+	if batch {
+		var err error
+		raw, err = internaljson.Array(data)
+		if err != nil {
+			return nil, err
 		}
-		for _, raw := range rawBatch {
-			msg, err := jsonrpc2.DecodeMessage(raw)
-			if err != nil {
-				return nil, true, err
-			}
-			msgs = append(msgs, msg)
+		if len(raw) == 0 {
+			return nil, fmt.Errorf("empty batch")
 		}
-		return msgs, true, nil
 	}
-	// Try again with a single message.
-	msg, err := jsonrpc2.DecodeMessage(data)
-	return []jsonrpc.Message{msg}, false, err
+	frame := &incomingFrame{messages: make([]jsonrpc.Message, len(raw)), batch: batch}
+	for i, v := range raw {
+		msg, err := jsonrpc.DecodeMessage(v)
+		if err != nil {
+			return nil, err
+		}
+		frame.messages[i] = msg
+		if req, ok := msg.(*jsonrpc.Request); ok && req.IsCall() {
+			if _, ok := frame.calls[req.ID]; ok {
+				return nil, fmt.Errorf("%w: duplicate message ID %v", jsonrpc2.ErrInvalidRequest, req.ID.Raw())
+			}
+			if frame.calls == nil {
+				frame.calls = make(map[jsonrpc.ID]int)
+			}
+			frame.calls[req.ID] = len(frame.calls)
+		}
+	}
+	return frame, nil
 }
 
 func (t *ioConn) Write(ctx context.Context, msg jsonrpc.Message) error {

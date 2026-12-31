@@ -264,7 +264,7 @@ func FuzzUnmarshalFieldIsolation(f *testing.F) {
 // 32 KiB for every call. Comparing with it also keeps [parseFlags] in step
 // with [newDecoder].
 func decodeStream(data []byte, v any, useNumber bool) error {
-	if err := checkMaxDepth(data, defaultMaxDepth); err != nil {
+	if _, err := scanStructure(data); err != nil {
 		return err
 	}
 	return newDecoder(bytes.NewReader(data), useNumber).Decode(v)

@@ -224,7 +224,7 @@ func DecodeMessage(data []byte) (Message, error) {
 		if params != nil && params[0] != '{' && params[0] != '[' && !bytes.Equal(params, []byte("null")) {
 			return nil, ErrInvalidRequest
 		}
-		req := &Request{ID: id, Params: params}
+		req := &Request{ID: id, Params: bytes.Clone(params)}
 		if err := json.Unmarshal(method, &req.Method); err != nil {
 			return nil, err
 		}
@@ -234,7 +234,7 @@ func DecodeMessage(data []byte) (Message, error) {
 		return nil, ErrInvalidRequest
 	}
 	if failure == nil {
-		return &Response{ID: id, Result: result}, nil
+		return &Response{ID: id, Result: bytes.Clone(result)}, nil
 	}
 	// Protocol errors may omit an ID when the peer could not identify the request.
 	obj, err := internaljson.Object(failure)
@@ -246,7 +246,8 @@ func DecodeMessage(data []byte) (Message, error) {
 	if json.Unmarshal(obj["code"], &code) != nil || code == nil || json.Unmarshal(obj["message"], &message) != nil || message == nil {
 		return nil, fmt.Errorf("%w: error requires an integer code and a string message", ErrInvalidRequest)
 	}
-	return &Response{ID: id, Error: &WireError{Code: *code, Message: *message, Data: obj["data"]}}, nil
+	wireErr := &WireError{Code: *code, Message: *message, Data: bytes.Clone(obj["data"])}
+	return &Response{ID: id, Error: wireErr}, nil
 }
 
 func marshalToRaw(obj any) (json.RawMessage, error) {

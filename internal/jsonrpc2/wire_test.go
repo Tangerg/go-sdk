@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/Tangerg/go-sdk/internal/jsonrpc2"
@@ -136,11 +137,46 @@ func TestDecodeResponseUnchanged(t *testing.T) {
 	}
 }
 
+func TestDecodeOwnsPayload(t *testing.T) {
+	const payload = `{ "x:y": [ "a\":b", {"n": 1.2300e+10} ], "x:y": null }`
+	for _, fields := range []string{
+		`"method":"a:b","params":` + payload,
+		`"result":` + payload,
+		`"error":{"code":1,"message":"x:y","data":` + payload + `}`,
+	} {
+		wire := []byte(`{"jsonrpc":"2.0","id":"i:d",` + fields + `}`)
+		msg, err := jsonrpc2.DecodeMessage(wire)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clear(wire)
+		var got json.RawMessage
+		switch m := msg.(type) {
+		case *jsonrpc2.Request:
+			got = m.Params
+		case *jsonrpc2.Response:
+			if m.Error == nil {
+				got = m.Result
+			} else {
+				got = m.Error.(*jsonrpc2.WireError).Data
+			}
+		}
+		if string(got) != payload {
+			t.Errorf("DecodeMessage(%s) payload = %s, want %s", fields, got, payload)
+		}
+	}
+}
+
 func TestRejectAmbiguousMessages(t *testing.T) {
 	for _, fields := range []string{
 		`"id":null,"method":"ping"`, `"id":5`, `"id":1,"result":null,"error":null`, `"id":1,"error":null`, `"id":1,"error":{}`,
 		`"id":1,"error":{"code":null,"message":"x"}`, `"id":1,"error":{"code":1,"message":null}`,
 		`"id":1,"error":{"code":1,"code":2,"message":"x"}`, `"id":1,"result":{},"method":"m"`,
+		`"id":1,"\u0069d":2,"result":null`,
+		`"id":1,"error":{"code":1,"message":"x","extra":1,"extr\u0061":2}`,
+		`"id":1,"result":[{"x": true,}]`,
+		`"id":1,"result":"` + "\xff" + `"`,
+		`"id":1,"result":` + strings.Repeat("[", 1000) + strings.Repeat("]", 1000),
 		`"id":1,"id":2,"result":{}`, `"method":null`, `"method":"m","params":1`,
 		`"id":1.2,"result":{}`, `"id":9223372036854775808,"result":{}`, `"id":1,"result":{}}{}`,
 	} {
@@ -158,6 +194,25 @@ func TestRejectAmbiguousMessages(t *testing.T) {
 			t.Fatal(err)
 		}
 		checkJSON(t, encoded, []byte(wire))
+	}
+}
+
+func BenchmarkDecodeMessage(b *testing.B) {
+	for _, tc := range []struct{ name, wire string }{
+		{"call", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hello"}}}`},
+		{"result", `{"jsonrpc":"2.0","id":2,"result":{"text":"` + strings.Repeat("x", 1<<20) + `"}}`},
+		{"error", `{"jsonrpc":"2.0","id":2,"error":{"code":-1,"message":"failed","data":"` + strings.Repeat("x", 1<<20) + `"}}`},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			data := []byte(tc.wire)
+			b.ReportAllocs()
+			b.SetBytes(int64(len(data)))
+			for b.Loop() {
+				if _, err := jsonrpc2.DecodeMessage(data); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
 
